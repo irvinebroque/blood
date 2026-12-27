@@ -47,3 +47,45 @@ pub fn countdown(x: i32) -> i32 {
     while i > 0 { i -= 1 }
     i
 }
+
+@export("mul_i32")
+pub fn mul_i32(x: i32, y: i32) -> i32 { x * y }
+
+@export("div_i32")
+pub fn div_i32(x: i32, y: i32) -> i32 { x / y }
+
+@export("rem_i32")
+pub fn rem_i32(x: i32, y: i32) -> i32 { x % y }
+
+@export("neg_i32")
+pub fn neg_i32(x: i32) -> i32 { -x }
+
+@export("mul_u32")
+pub fn mul_u32(x: u32, y: u32) -> u32 { x * y }
+
+@export("div_u32")
+pub fn div_u32(x: u32, y: u32) -> u32 { x / y }
+
+@export("rem_u32")
+pub fn rem_u32(x: u32, y: u32) -> u32 { x % y }
+
+@export("mul_i64")
+pub fn mul_i64(x: i64, y: i64) -> i64 { x * y }
+
+@export("div_i64")
+pub fn div_i64(x: i64, y: i64) -> i64 { x / y }
+
+@export("rem_i64")
+pub fn rem_i64(x: i64, y: i64) -> i64 { x % y }
+
+@export("neg_i64")
+pub fn neg_i64(x: i64) -> i64 { -x }
+
+@export("mul_u64")
+pub fn mul_u64(x: u64, y: u64) -> u64 { x * y }
+
+@export("div_u64")
+pub fn div_u64(x: u64, y: u64) -> u64 { x / y }
+
+@export("rem_u64")
+pub fn rem_u64(x: u64, y: u64) -> u64 { x % y }

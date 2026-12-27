@@ -11,8 +11,11 @@ memory. The module exports the selected integer functions. External services bec
 `common: Link { ld_flags: ["--allow-undefined"] }`. A JavaScript host can wrap these
 imports in `WebAssembly.Suspending` and exports in `WebAssembly.promising` for JSPI.
 
-The experiment supports a subset of integer code, records, variant matching and
-recursive enums. It can construct and grow owned vectors of 64-bit integers, read
+The experiment supports records, variant matching, recursive enums and a subset
+of integer code. Checked 32-bit and 64-bit arithmetic includes addition,
+subtraction, multiplication, division, remainder and signed negation. As in
+Blood, both signed division and remainder trap on the minimum value and -1.
+The backend can construct and grow owned vectors of 64-bit integers, read
 borrowed slices, concatenate UTF-8 strings, take views and read their bytes.
 Imports and exports use 32-bit or 64-bit integers. The usual ownership and type
 checks run before emission. Failure branches stay in the generated control flow.
@@ -53,7 +56,8 @@ done
 ```
 
 Both modules must agree with the same independent arithmetic, UTF-8 and view
-expectations. The checks include signed overflow, unsigned carry, out-of-range
+expectations. The checks include signed overflow, unsigned carry, division by
+zero, exact products near the signed and unsigned limits, out-of-range
 indices with high bits set, a mid-code-point slice, a recursive tree, a loop and
 a borrowed vector slice after growth. Run the driver tests separately with
 `blood test compiler/drive/build/wasmgc_tests.blood` from the repository root.

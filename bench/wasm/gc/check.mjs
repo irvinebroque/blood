@@ -33,4 +33,25 @@ export function checkValues(module) {
     expect('text', [i], [206n, 187n, 65n][i] ?? 'trap');
     expect('prefix', [i], [0n, 1n, 3n, 4n].includes(i) ? i : 'trap');
   }
+  for (const bits of [32, 64]) {
+    const high = 1n << BigInt(bits - 1);
+    const root = 1n << BigInt(bits / 2);
+    const words = [-high, 1n - high, -root, -3n, -2n, -1n, 0n, 1n, 2n, 3n, root - 1n, root, high - 1n];
+    const wire = n => bits === 32 ? Number(BigInt.asIntN(32, n)) : BigInt.asIntN(64, n);
+    for (const signed of [true, false]) {
+      const type = (signed ? 'i' : 'u') + bits;
+      const value = n => signed ? n : BigInt.asUintN(bits, n);
+      const result = n => value(BigInt.asIntN(bits, n)) === n ? wire(n) : 'trap';
+      for (const x of words.map(value)) {
+        if (signed) expect('neg_' + type, [wire(x)], result(-x));
+        for (const y of words.map(value)) {
+          const args = [wire(x), wire(y)];
+          const invalid = y === 0n || (signed && x === -high && y === -1n);
+          expect('mul_' + type, args, result(x * y));
+          expect('div_' + type, args, invalid ? 'trap' : wire(x / y));
+          expect('rem_' + type, args, invalid ? 'trap' : wire(x % y));
+        }
+      }
+    }
+  }
 }

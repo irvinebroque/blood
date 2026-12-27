@@ -104,6 +104,10 @@ priv fn instruction(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f:
             return
         }
         .Copy { dst, src } => { get(mut out, reg(f, src)); dst }
+        .Unary { dst, ty, op: kind, src } => {
+            unary(mut out, m, ty, kind, reg(f, src))?
+            dst
+        }
         .Binary { dst, operand_ty, op: kind, lhs, rhs } => {
             binary(mut out, m, f, operand_ty, kind, lhs, rhs, dst)?
             dst

@@ -1,5 +1,34 @@
 namespace blood.wasmgc
 
+priv fn is_minimum(mut out: binfmt.ByteSink, src: u64, wide: bool) {
+    get(mut out, src)
+    constant(mut out, if wide { 1u64 << 63 } else { 1u64 << 31 }, wide)
+    out.push_u8(if wide { 0x51 } else { 0x46 })
+}
+
+priv fn unary(mut out: binfmt.ByteSink, m: compiler.BirModule, ty: u32, kind: compiler.BirUnaryOp, src: u64) fails { compiler.BodyGap } {
+    if kind is .BoolNot {
+        get(mut out, src)
+        out.push_u8(0x45)
+        return
+    }
+    let .Scalar { scalar } = m.types[ty.to_u64()] else { fail compiler.BodyGap { reason: "non-scalar unary operation" } }
+    if compiler.bit_width(scalar) < 32 { fail compiler.BodyGap { reason: "narrow unary operation" } }
+    let wide = integer(scalar)? == 0x7e
+    match kind {
+        .IntNegChecked | .IntNegWrap | .IntNegNoWrap => {
+            if kind is .IntNegChecked {
+                is_minimum(mut out, src, wide)
+                guard(mut out)
+            }
+            constant(mut out, 0, wide)
+            get(mut out, src)
+            out.push_u8(if wide { 0x7d } else { 0x6b })
+        }
+        _ => fail compiler.BodyGap { reason: "unsupported unary operation" }
+    }
+}
+
 priv fn binary(mut out: binfmt.ByteSink, m: compiler.BirModule, f: compiler.BirFunction, ty: u32, kind: compiler.BirBinOp, lhs: u32, rhs: u32, dst: u32) fails { compiler.BodyGap } {
     let scalar = match m.types[ty.to_u64()] {
         .Scalar { scalar } => scalar
@@ -10,8 +39,6 @@ priv fn binary(mut out: binfmt.ByteSink, m: compiler.BirModule, f: compiler.BirF
     let signed = compiler.is_signed_int(scalar)
     let a = reg(f, lhs)
     let b = reg(f, rhs)
-    get(mut out, a)
-    get(mut out, b)
     let compare: u8 = if wide { 0x51 } else { 0x46 }
     let math: u8 = if wide { 0x7c } else { 0x6a }
     let sign: u8 = if signed { 0 } else { 1 }
@@ -24,18 +51,45 @@ priv fn binary(mut out: binfmt.ByteSink, m: compiler.BirModule, f: compiler.BirF
         .Ge => compare + 8 + sign
         .IntAddChecked | .IntAddWrap | .IntAddNoWrap => math
         .IntSubChecked | .IntSubWrap | .IntSubNoWrap => math + 1
-        .IntMulWrap | .IntMulNoWrap => math + 2
+        .IntMulChecked | .IntMulWrap | .IntMulNoWrap => math + 2
+        .IntDivChecked | .IntDivNonZero => math + 3 + sign
+        .IntRemChecked | .IntRemNonZero => math + 5 + sign
         .BitAnd => math + 7
         .BitOr => math + 8
         .BitXor => math + 9
         _ => fail compiler.BodyGap { reason: "unsupported binary operation" }
     }
     if opcode >= math && compiler.bit_width(scalar) < 32 { fail compiler.BodyGap { reason: "narrow arithmetic" } }
+    if signed && kind is .IntRemChecked {
+        // Wasm rem_s returns zero for MIN % -1. Blood traps on this pair.
+        is_minimum(mut out, a, wide)
+        get(mut out, b)
+        constant(mut out, std.u64.MAX, wide)
+        out.push_bytes([compare, 0x71])
+        guard(mut out)
+    }
+    get(mut out, a)
+    get(mut out, b)
     out.push_u8(opcode)
-    if !(kind is .IntAddChecked || kind is .IntSubChecked) { return }
+    if !(kind is .IntAddChecked || kind is .IntSubChecked || kind is .IntMulChecked) { return }
     let result = reg(f, dst)
     set(mut out, result)
-    if signed {
+    if kind is .IntMulChecked {
+        // For b != 0 an exact product divided by b recovers a. The signed
+        // division trap on MIN / -1 is itself an overflowing product.
+        get(mut out, b)
+        constant(mut out, 0, wide)
+        out.push_bytes([compare + 1, 0x04, 0x40])
+        get(mut out, result)
+        get(mut out, b)
+        out.push_u8(math + 3 + sign)
+        get(mut out, a)
+        out.push_u8(compare + 1)
+        guard(mut out)
+        out.push_u8(0x0b)
+        get(mut out, result)
+        return
+    } else if signed {
         // Addition overflows if both operand signs differ from the sum.
         // Subtraction overflows if the operands and the left/result differ.
         get(mut out, a)
