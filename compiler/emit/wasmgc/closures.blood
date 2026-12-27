@@ -54,7 +54,7 @@ priv fn call_function(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, 
     }
     out.push_bytes([2, 0x40])
     for k in 0..shape.targets.len() {
-        get(mut out, reg(f, callee))
+        get(mut out, reg(p, callee))
         cast_ref(mut out, id)
         field(mut out, id, 0)
         constant(mut out, k, false)
@@ -62,13 +62,13 @@ priv fn call_function(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, 
         arguments(mut out, m, p, f, args)?
         let end = if k + 1 < shape.starts.len() { shape.starts[k + 1] } else { shape.fields.len() }
         for i in shape.starts[k]..end {
-            get(mut out, reg(f, callee))
+            get(mut out, reg(p, callee))
             cast_ref(mut out, id)
             field(mut out, id, i + 1)
         }
         out.push_u8(0x10)
         index(mut out, p.functions.get(shape.targets[k]) ?? fail compiler.BodyGap { reason: "unknown function" })
-        set(mut out, reg(f, dst))
+        set(mut out, reg(p, dst))
         out.push_bytes([0x0c, 1, 0x0b])
     }
     out.push_bytes([0, 0x0b])

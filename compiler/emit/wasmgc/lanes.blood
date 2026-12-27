@@ -16,7 +16,7 @@ priv fn lane_get(mut out: binfmt.ByteSink, id: u64, src: u64, i: u64) {
     gc(mut out, 13, id)
 }
 
-priv fn lane_op(mut out: binfmt.ByteSink, m: compiler.BirModule, f: compiler.BirFunction, id: u64, i: u64, a: u64, b: u64, op: compiler.BirOp) fails { compiler.BodyGap } {
+priv fn lane_op(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, id: u64, i: u64, a: u64, b: u64, op: compiler.BirOp) fails { compiler.BodyGap } {
     match op {
         .LaneBinary { op: kind, lhs, .. } => {
             let signed = m.types[base_type(m, f.reg_types[lhs.to_u64()])] is .Simd { lane: .I8, .. }
@@ -47,7 +47,7 @@ priv fn lane_op(mut out: binfmt.ByteSink, m: compiler.BirModule, f: compiler.Bir
         }
         .LaneOp { kind: .Select, args, .. } => {
             lane_get(mut out, id, b, i)
-            lane_get(mut out, id, reg(f, args[2]), i)
+            lane_get(mut out, id, reg(p, args[2]), i)
             lane_get(mut out, id, a, i)
             out.push_u8(0x1b)
         }
@@ -94,16 +94,16 @@ priv fn lanes(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compi
         return
     }
     let id = p.shapes.len() + 2
-    let tmp = scratch(f)
+    let tmp = scratch(p)
     let i = tmp + 2
     let (dest, width, a, b) = match op {
         .LaneSplat { dst, ty, src } => {
-            get(mut out, reg(f, src))
+            get(mut out, reg(p, src))
             let width = lane_count(m, ty)?
             constant(mut out, width, false)
             gc(mut out, 6, id)
             fixed_sequence(mut out, id, width)
-            set(mut out, reg(f, dst))
+            set(mut out, reg(p, dst))
             return
         }
         .LaneOp { kind: .Store, place: .Some(place), args, ty, .. } => {
@@ -111,9 +111,9 @@ priv fn lanes(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compi
             let n = lane_count(m, ty)?
             load(mut out, m, p, f, place)?
             set(mut out, tmp)
-            span(mut out, id, tmp, reg(f, args[1]), n)
-            address(mut out, id, tmp, reg(f, args[1]))
-            part(mut out, id, reg(f, args[0]), 0)
+            span(mut out, id, tmp, reg(p, args[1]), n)
+            address(mut out, id, tmp, reg(p, args[1]))
+            part(mut out, id, reg(p, args[0]), 0)
             constant(mut out, 0, false)
             constant(mut out, n, false)
             gc(mut out, 17, id)
@@ -123,14 +123,14 @@ priv fn lanes(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compi
         .LaneOp { kind: .Load, dst: .Some(dst), args, ty, .. } => {
             if array_id(m, p, f.reg_types[args[0].to_u64()])? != id { fail compiler.BodyGap { reason: "vector load requires bytes" } }
             let n = lane_count(m, ty)?
-            let src = reg(f, args[0])
-            let pos = reg(f, args[1])
+            let src = reg(p, args[0])
+            let pos = reg(p, args[1])
             span(mut out, id, src, pos, n)
             constant(mut out, n, false)
             gc(mut out, 7, id)
             fixed_sequence(mut out, id, n)
-            set(mut out, reg(f, dst))
-            part(mut out, id, reg(f, dst), 0)
+            set(mut out, reg(p, dst))
+            part(mut out, id, reg(p, dst), 0)
             constant(mut out, 0, false)
             address(mut out, id, src, pos)
             constant(mut out, n, false)
@@ -138,11 +138,11 @@ priv fn lanes(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compi
             index(mut out, id)
             return
         }
-        .LaneOp { kind: .Movemask, dst: .Some(dst), args, ty, .. } => (reg(f, dst), lane_count(m, ty)?, reg(f, args[0]), 0u64)
-        .Unary { dst, src, ty, .. } => (reg(f, dst), lane_count(m, ty)?, reg(f, src), 0u64)
-        .LaneOp { kind: .Select, dst: .Some(dst), args, ty, .. } => (reg(f, dst), lane_count(m, ty)?, reg(f, args[0]), reg(f, args[1]))
-        .LaneOp { dst: .Some(dst), args, ty, .. } if args.len() == 2 => (reg(f, dst), lane_count(m, ty)?, reg(f, args[0]), reg(f, args[1]))
-        .LaneBinary { dst, lhs, rhs, ty, .. } => (reg(f, dst), lane_count(m, ty)?, reg(f, lhs), reg(f, rhs))
+        .LaneOp { kind: .Movemask, dst: .Some(dst), args, ty, .. } => (reg(p, dst), lane_count(m, ty)?, reg(p, args[0]), 0u64)
+        .Unary { dst, src, ty, .. } => (reg(p, dst), lane_count(m, ty)?, reg(p, src), 0u64)
+        .LaneOp { kind: .Select, dst: .Some(dst), args, ty, .. } => (reg(p, dst), lane_count(m, ty)?, reg(p, args[0]), reg(p, args[1]))
+        .LaneOp { dst: .Some(dst), args, ty, .. } if args.len() == 2 => (reg(p, dst), lane_count(m, ty)?, reg(p, args[0]), reg(p, args[1]))
+        .LaneBinary { dst, lhs, rhs, ty, .. } => (reg(p, dst), lane_count(m, ty)?, reg(p, lhs), reg(p, rhs))
         _ => fail compiler.BodyGap { reason: "unsupported vector operation" }
     }
     let mask = op is .LaneOp { kind: .Movemask, .. }
@@ -168,7 +168,7 @@ priv fn lanes(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compi
     } else {
         part(mut out, id, dest, 0)
         get(mut out, i)
-        lane_op(mut out, m, f, id, i, a, b, op)?
+        lane_op(mut out, m, p, f, id, i, a, b, op)?
         gc(mut out, 14, id)
     }
     get(mut out, i)
@@ -189,13 +189,13 @@ priv fn word_lanes(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: 
     let result = id
     let dest = match op {
         .LaneGet { dst, src, index: pos, .. } => {
-            read_at(mut out, id, reg(f, src), reg(f, pos), false)
+            read_at(mut out, id, reg(p, src), reg(p, pos), false)
             if lane is .I16 { out.push_u8(0xc1) }
-            set(mut out, reg(f, dst))
+            set(mut out, reg(p, dst))
             return
         }
         .LaneSplat { dst, src, .. } => {
-            get(mut out, reg(f, src))
+            get(mut out, reg(p, src))
             constant(mut out, width, false)
             gc(mut out, 6, id)
             dst
@@ -214,7 +214,7 @@ priv fn word_lanes(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: 
             }
             for i in 0..width {
                 for r in [lhs, rhs] {
-                    part(mut out, id, reg(f, r), 0)
+                    part(mut out, id, reg(p, r), 0)
                     constant(mut out, i, false)
                     gc(mut out, 11, id)
                     if signed { out.push_u8(0xc1) }
@@ -232,8 +232,8 @@ priv fn word_lanes(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: 
         }
         .LaneOp { kind: .Load, dst: .Some(dst), args, .. } => {
             if array_id(m, p, f.reg_types[args[0].to_u64()])? != bytes { fail compiler.BodyGap { reason: "expected byte source" } }
-            let src = reg(f, args[0])
-            let pos = reg(f, args[1])
+            let src = reg(p, args[0])
+            let pos = reg(p, args[1])
             span(mut out, bytes, src, pos, width * stride)
             for i in 0..width {
                 for j in 0..stride {
@@ -253,7 +253,7 @@ priv fn word_lanes(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: 
         }
         .LaneOp { kind: .WidenU8, dst: .Some(dst), args, .. } => {
             for i in 0..width {
-                part(mut out, bytes, reg(f, args[0]), 0)
+                part(mut out, bytes, reg(p, args[0]), 0)
                 constant(mut out, i, false)
                 gc(mut out, 13, bytes)
             }
@@ -263,12 +263,12 @@ priv fn word_lanes(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: 
         }
         .LaneOp { kind: .StoreSlice, place: .Some(place), args, .. } => {
             if array_id(m, p, compiler.place_ty(f, place))? != id { fail compiler.BodyGap { reason: "expected word destination" } }
-            let tmp = scratch(f)
+            let tmp = scratch(p)
             load(mut out, m, p, f, place)?
             set(mut out, tmp)
-            span(mut out, id, tmp, reg(f, args[1]), width)
-            address(mut out, id, tmp, reg(f, args[1]))
-            part(mut out, id, reg(f, args[0]), 0)
+            span(mut out, id, tmp, reg(p, args[1]), width)
+            address(mut out, id, tmp, reg(p, args[1]))
+            part(mut out, id, reg(p, args[0]), 0)
             constant(mut out, 0, false)
             constant(mut out, width, false)
             gc(mut out, 17, id)
@@ -277,15 +277,15 @@ priv fn word_lanes(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: 
         }
         .LaneOp { kind: .Store, place: .Some(place), args, .. } => {
             if array_id(m, p, compiler.place_ty(f, place))? != bytes { fail compiler.BodyGap { reason: "expected byte destination" } }
-            let tmp = scratch(f)
+            let tmp = scratch(p)
             load(mut out, m, p, f, place)?
             set(mut out, tmp)
-            span(mut out, bytes, tmp, reg(f, args[1]), width * stride)
+            span(mut out, bytes, tmp, reg(p, args[1]), width * stride)
             for i in 0..width * stride {
-                address(mut out, bytes, tmp, reg(f, args[1]))
+                address(mut out, bytes, tmp, reg(p, args[1]))
                 constant(mut out, i, false)
                 out.push_u8(0x6a)
-                part(mut out, id, reg(f, args[0]), 0)
+                part(mut out, id, reg(p, args[0]), 0)
                 constant(mut out, i / stride, false)
                 gc(mut out, 11, id)
                 constant(mut out, 8 * (i % stride), false)
@@ -297,5 +297,5 @@ priv fn word_lanes(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: 
         _ => fail compiler.BodyGap { reason: "unsupported word lane operation" }
     }
     fixed_sequence(mut out, result, width)
-    set(mut out, reg(f, dest))
+    set(mut out, reg(p, dest))
 }

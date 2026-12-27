@@ -28,7 +28,7 @@ priv fn project(mut out: binfmt.ByteSink, p: Plan, def: u32, offset: u64) fails 
 }
 
 priv fn load(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, place: compiler.BirPlace) fails { compiler.BodyGap } {
-    get(mut out, slot_id(f, place.root))
+    get(mut out, slot_id(p, place.root))
     let ty = f.slots[place.root.to_u64()].ty
     for part in place.projections {
         ty = match part {
@@ -42,8 +42,8 @@ priv fn load(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compil
                 field_ty
             }
             .Index { index: pos, elem_ty, .. } => {
-                set(mut out, scratch(f))
-                read_element(mut out, m, p, ty, scratch(f), reg(f, pos), elem_ty)?
+                set(mut out, scratch(p))
+                read_element(mut out, m, p, ty, scratch(p), reg(p, pos), elem_ty)?
                 elem_ty
             }
             .Deref { elem_ty, mutable: false } => elem_ty
@@ -52,14 +52,14 @@ priv fn load(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compil
     }
 }
 
-priv fn make_enum(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, def: u32, variant: u32, fields: Vec<u32>) fails { compiler.BodyGap } {
+priv fn make_enum(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, def: u32, variant: u32, fields: Vec<u32>) fails { compiler.BodyGap } {
     let id = shape_index(p, def)?
     let shape = p.shapes.values_view()[id]
     let start = variant_offset(p, def, variant)? - 1
     constant(mut out, variant.to_u64(), false)
     for i in 0..shape.fields.len() {
         if i >= start && i - start < fields.len() {
-            get(mut out, reg(f, fields[i - start]))
+            get(mut out, reg(p, fields[i - start]))
         } else {
             let ty = value_type(m, shape.fields[i])?
             if ty == 0x6d { null_value(mut out, m, p, shape.fields[i])? }
@@ -95,7 +95,7 @@ priv fn writebacks(m: compiler.BirModule, f: compiler.BirFunction) -> Vec<u32> {
 // fields from the innermost one out, stopping at the last array or slot.
 // Each inout result sees the previous result's updated sibling fields.
 priv fn store(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, place: compiler.BirPlace) fails { compiler.BodyGap } {
-    let local = slot_id(f, place.root)
+    let local = slot_id(p, place.root)
     if place.projections.is_empty() {
         for param in f.params {
             if param.slot == place.root && param.convention is .Inout && !writeback(m, param.ty) {
@@ -106,7 +106,7 @@ priv fn store(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compi
         return
     }
     let ty = compiler.place_ty(f, place)
-    let tmp = scratch(f)
+    let tmp = scratch(p)
     let value = tmp + match value_type(m, ty)? { 0x6d => 1u64, 0x7e => 3u64, _ => 2u64 }
     set(mut out, value)
     let prefix = compiler.BirPlace { root: place.root, projections: [] }
@@ -121,8 +121,8 @@ priv fn store(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compi
         array = array_id(m, p, compiler.place_ty(f, prefix))?
         load(mut out, m, p, f, prefix)?
         set(mut out, tmp)
-        span(mut out, array, tmp, reg(f, pos), 1)
-        address(mut out, array, tmp, reg(f, pos))
+        span(mut out, array, tmp, reg(p, pos), 1)
+        address(mut out, array, tmp, reg(p, pos))
         prefix.projections.push(place.projections[start - 1])
     }
     for i in start..place.projections.len() {

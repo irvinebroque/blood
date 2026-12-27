@@ -15,6 +15,11 @@ struct SpillLife {
     entries: Vec<u64> = []
 }
 
+/// One interval per register followed by one per slot, in BIR index order.
+pub fn spill_intervals(f: BirFunction) -> Vec<SpillLife> {
+    Vec.filled(f.reg_types.len() + f.slots.len(), SpillLife {})
+}
+
 priv fn SpillLife.note_first(mut r: SpillLife, at: u64) {
     let earlier = match r.first { .None => true, .Some(f) => at < f }
     if earlier { r.first = .Some(at) }
@@ -265,7 +270,7 @@ priv fn array_store_source(m: BirModule, f: BirFunction, inst: BirInst, program:
 
 priv fn spill_lives(m: BirModule, mut memo: AbiMemo, f: BirFunction, program: Option<NativeProgram>) -> Vec<SpillLife> fails { NativeGap } {
     let n = f.reg_types.len()
-    let lives = Vec.filled(n + f.slots.len(), SpillLife {})
+    let lives = spill_intervals(f)
     let cfg = Vec.filled(f.blocks.len(), SpillBlock {})
     let owned = Vec.filled(f.slots.len(), false)
     if f.counted is .Some(own) {

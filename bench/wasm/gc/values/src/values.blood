@@ -89,3 +89,22 @@ pub fn div_u64(x: u64, y: u64) -> u64 { x / y }
 
 @export("rem_u64")
 pub fn rem_u64(x: u64, y: u64) -> u64 { x % y }
+
+priv fn add_row(mut total: i64, width: i32) {
+    let j = width
+    while j > 0 {
+        if j % 2 == 0 { total += 2 } else { total += 1 }
+        j -= 1
+    }
+}
+
+@export("rows")
+pub fn rows(n: i32, seed: i64) -> i64 {
+    let total = seed
+    let i = n
+    while i > 0 {
+        add_row(mut total, i)
+        i -= 1
+    }
+    total
+}

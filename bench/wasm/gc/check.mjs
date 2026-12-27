@@ -29,6 +29,11 @@ export function checkValues(module) {
     }
   }
   for (const x of [-19, 0, 1, 17, 1000]) expect('countdown', [x], Math.min(0, x));
+  // Each row contributes its width plus one for every even column.
+  for (let n = 0; n <= 128; n++) {
+    const sum = n * (n + 1) / 2 + Math.floor(n * n / 4);
+    expect('rows', [n, -91n], BigInt(sum) - 91n);
+  }
   for (const i of [0n, 1n, 2n, 3n, 4n, 5n, -1n, 1n << 32n]) {
     expect('text', [i], [206n, 187n, 65n][i] ?? 'trap');
     expect('prefix', [i], [0n, 1n, 3n, 4n].includes(i) ? i : 'trap');

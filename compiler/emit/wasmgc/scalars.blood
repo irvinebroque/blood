@@ -65,7 +65,7 @@ priv fn mul_high(mut out: binfmt.ByteSink, a: u64, b: u64, tmp: u64) {
     out.push_bytes([0xa7, 0xad, 0x7c, 0x42, 32, 0x88, 0x7c])
 }
 
-priv fn binary(mut out: binfmt.ByteSink, m: compiler.BirModule, f: compiler.BirFunction, ty: u32, kind: compiler.BirBinOp, lhs: u32, rhs: u32, dst: u32) fails { compiler.BodyGap } {
+priv fn binary(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, ty: u32, kind: compiler.BirBinOp, lhs: u32, rhs: u32, dst: u32) fails { compiler.BodyGap } {
     let scalar = match m.types[ty.to_u64()] {
         .Scalar { scalar } => scalar
         .Bool => compiler.BirScalar.U8
@@ -73,13 +73,13 @@ priv fn binary(mut out: binfmt.ByteSink, m: compiler.BirModule, f: compiler.BirF
     }
     let wide = integer(scalar)? == 0x7e
     let signed = compiler.is_signed_int(scalar)
-    let a = reg(f, lhs)
-    let b = reg(f, rhs)
+    let a = reg(p, lhs)
+    let b = reg(p, rhs)
     let compare: u8 = if wide { 0x51 } else { 0x46 }
     let math: u8 = if wide { 0x7c } else { 0x6a }
     let sign: u8 = if signed { 0 } else { 1 }
     if kind is .IntMulHigh && scalar is .U64 {
-        mul_high(mut out, a, b, reg(f, dst))
+        mul_high(mut out, a, b, reg(p, dst))
         return
     }
     if kind is .ShlChecked || kind is .ShrChecked {
@@ -116,12 +116,12 @@ priv fn binary(mut out: binfmt.ByteSink, m: compiler.BirModule, f: compiler.BirF
         if kind is .ShlWrap || kind is .ShrWrap { out.push_bytes([0x41, 7, 0x71]) }
         out.push_u8(opcode)
         if kind is .IntAddChecked || kind is .IntSubChecked || kind is .IntMulChecked {
-            set(mut out, reg(f, dst))
-            get(mut out, reg(f, dst))
+            set(mut out, reg(p, dst))
+            get(mut out, reg(p, dst))
             constant(mut out, 255, false)
             out.push_u8(0x4b)
             guard(mut out)
-            get(mut out, reg(f, dst))
+            get(mut out, reg(p, dst))
         } else if opcode <= math + 2 || opcode == math + 10 { constant(mut out, 255, false); out.push_u8(0x71) }
         return
     }
@@ -137,7 +137,7 @@ priv fn binary(mut out: binfmt.ByteSink, m: compiler.BirModule, f: compiler.BirF
     get(mut out, b)
     out.push_u8(opcode)
     if !(kind is .IntAddChecked || kind is .IntSubChecked || kind is .IntMulChecked) { return }
-    let result = reg(f, dst)
+    let result = reg(p, dst)
     set(mut out, result)
     if kind is .IntMulChecked {
         // For b != 0 an exact product divided by b recovers a. The signed

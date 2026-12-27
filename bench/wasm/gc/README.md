@@ -11,6 +11,13 @@ memory. The module exports the selected library functions. External services bec
 `common: Link { ld_flags: ["--allow-undefined"] }`. A JavaScript host can wrap these
 imports in `WebAssembly.Suspending` and exports in `WebAssembly.promising` for JSPI.
 
+The emitter reuses a Wasm local when its previous value is dead and its
+Wasm type matches. It traces live values through predecessors, including
+loop edges, and keeps mutable parameters live through each return.
+Forward edges use direct branches. Only the entry and destinations of
+backward edges appear in the dispatch table. Acyclic functions laid out
+in forward order need no dispatcher.
+
 The experiment supports records, variant matching, recursive enums and a subset
 of integer code. Checked 32-bit and 64-bit arithmetic includes addition,
 subtraction, multiplication, division, remainder and signed negation. As in
@@ -115,7 +122,9 @@ Both modules must agree with the same independent arithmetic, UTF-8 and view
 expectations. The checks include signed overflow, unsigned carry, division by
 zero, exact products near the signed and unsigned limits, out-of-range
 indices with high bits set, a mid-code-point slice, a recursive tree, a loop and
-a borrowed vector slice after growth. Run the driver tests separately with
+a borrowed vector slice after growth. The nested-loop check compares updates
+to a mutable parameter with a closed-form sum for 129 different row counts.
+Run `blood test compiler/emit/wasmgc/locals_tests.blood` and
 `blood test compiler/drive/build/wasmgc_tests.blood` from the repository root.
 
 The [packet fixture](packets/src/packets.blood) exercises derived `bind.Pack`

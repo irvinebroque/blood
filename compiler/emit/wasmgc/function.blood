@@ -1,58 +1,43 @@
 namespace blood.wasmgc
 
-priv fn function_body(m: compiler.BirModule, p: Plan, f: compiler.BirFunction, updates: Vec<u32>) -> binfmt.ByteSink fails { compiler.BodyGap } {
+priv fn function_body(m: compiler.BirModule, mut p: Plan, f: compiler.BirFunction, updates: Vec<u32>) -> binfmt.ByteSink fails { compiler.BodyGap } {
     let out = binfmt.ByteSink.new()
-    let pc = f.params.len() + f.reg_types.len() + f.slots.len()
-    index(mut out, f.reg_types.len() + f.slots.len() + (if p.projected { 4u64 } else if p.sequences { 3u64 } else { 1u64 }))
     let cells = cell_handles(m, p, f)?
-    for i in 0..f.reg_types.len() {
-        let ty = cells.get(i.to_u32()) ?? f.reg_types[i]
+    p.locals = allocate_locals(m, f, cells, updates)?
+    index(mut out, p.locals.types.len() + (if p.projected { 4u64 } else if p.sequences { 3u64 } else { 1u64 }))
+    for ty in p.locals.types {
         out.push_u8(1)
         write_type(mut out, m, p, ty)?
-    }
-    for slot in f.slots {
-        out.push_u8(1)
-        write_type(mut out, m, p, slot.ty)?
     }
     out.push_bytes([1, 0x7f])
     if p.sequences || p.projected { out.push_bytes([2, 0x6d, 1, 0x7f]) }
     if p.projected { out.push_bytes([1, 0x7e]) }
     for i in 0..f.params.len() {
         get(mut out, i)
-        set(mut out, slot_id(f, f.params[i].slot))
+        set(mut out, slot_id(p, f.params[i].slot))
     }
-    // A nested block for each destination makes the BIR program counter
-    // a br_table index. The extra default label traps an invalid index.
     let count = f.blocks.len()
-    let dispatch = count > 1 || !(f.blocks[0].term is .Return || f.blocks[0].term is .Trap)
-    if dispatch {
-        out.push_bytes([3, 0x40])
-        for _ in 0..count + 1 { out.push_bytes([2, 0x40]) }
-        get(mut out, pc)
-        out.push_u8(0x0e)
-        index(mut out, count)
-        for i in 0..count + 1 { index(mut out, i) }
-    }
+    let back = open_blocks(mut out, f, p.locals.pc)
     for i in 0..count {
         let block = f.blocks[i]
         if block.id.to_u64() != i { fail compiler.BodyGap { reason: "non-contiguous block ids" } }
-        if dispatch { out.push_u8(0x0b) }
+        if i > 0 { out.push_u8(0x0b) }
         for inst in block.insts {
             match inst.op {
                 .AtomicAddr { dst, place } => {
                     load(mut out, m, p, f, place)?
-                    set(mut out, reg(f, dst))
+                    set(mut out, reg(p, dst))
                 }
                 .CellLoad { dst, addr } | .CellStore { val: dst, addr } => {
                     let ty = cells.get(addr) ?? fail compiler.BodyGap { reason: "unknown cell address" }
                     let id = record_index(m, p, ty)?
                     if p.shapes.values_view()[id].fields[0] != f.reg_types[dst.to_u64()] { fail compiler.BodyGap { reason: "cell type mismatch" } }
-                    get(mut out, reg(f, addr))
+                    get(mut out, reg(p, addr))
                     if inst.op is .CellLoad {
                         field(mut out, id, 0)
-                        set(mut out, reg(f, dst))
+                        set(mut out, reg(p, dst))
                     } else {
-                        get(mut out, reg(f, dst))
+                        get(mut out, reg(p, dst))
                         gc(mut out, 5, id)
                         index(mut out, 0)
                     }
@@ -63,57 +48,21 @@ priv fn function_body(m: compiler.BirModule, p: Plan, f: compiler.BirFunction, u
                 .Some(.Copy { dst, .. }) | .Some(.CopyReg { dst, .. }) => {
                     let ty = f.reg_types[dst.to_u64()]
                     if p.copies.contains(ty) {
-                        get(mut out, reg(f, dst))
+                        get(mut out, reg(p, dst))
                         copy_call(mut out, p, ty)
-                        set(mut out, reg(f, dst))
+                        set(mut out, reg(p, dst))
                     }
                 }
                 _ => ()
             }
         }
-        terminate(mut out, f, block.term, pc, count - i, updates)?
+        terminate(mut out, p, block.term, back, i, updates)?
     }
-    if dispatch { out.push_bytes([0x0b, 0, 0x0b, 0]) }
+    if !back.is_empty() { out.push_bytes([0x0b, 0, 0x0b, 0]) }
     out.push_u8(0x0b)
     out
 }
 
-priv fn reg(f: compiler.BirFunction, id: u32) -> u64 { f.params.len() + id.to_u64() }
-priv fn slot_id(f: compiler.BirFunction, id: u32) -> u64 { f.params.len() + f.reg_types.len() + id.to_u64() }
-
-priv fn terminate(mut out: binfmt.ByteSink, f: compiler.BirFunction, term: compiler.BirTerminator, pc: u64, depth: u64, updates: Vec<u32>) fails { compiler.BodyGap } {
-    match term {
-        .Return { value, .. } => {
-            get(mut out, reg(f, value))
-            for slot in updates { get(mut out, slot_id(f, slot)) }
-            out.push_u8(0x0f)
-            return
-        }
-        .Trap => { out.push_u8(0); return }
-        .Interrupt => fail compiler.BodyGap { reason: "interrupt" }
-        .Jump { target } => constant(mut out, target.to_u64(), false)
-        .Branch { cond, then_bb, else_bb, .. } => {
-            constant(mut out, then_bb.to_u64(), false)
-            constant(mut out, else_bb.to_u64(), false)
-            get(mut out, reg(f, cond))
-            out.push_u8(0x1b)
-        }
-        .Switch { discr, discr_ty, cases, default_bb } => {
-            let wide = compiler.bit_width(discr_ty) == 64
-            constant(mut out, default_bb.to_u64(), false)
-            for c in cases {
-                constant(mut out, c.block.to_u64(), false)
-                get(mut out, reg(f, discr))
-                constant(mut out, compiler.canonical_scalar_bits(discr_ty, c.case), wide)
-                out.push_u8(if wide { 0x52 } else { 0x47 })
-                out.push_u8(0x1b)
-            }
-        }
-    }
-    set(mut out, pc)
-    out.push_u8(0x0c)
-    index(mut out, depth)
-}
 
 priv fn instruction(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, op: compiler.BirOp) fails { compiler.BodyGap } {
     let dest = match op {
@@ -129,7 +78,7 @@ priv fn instruction(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f:
         .TargetOs { dst } => {
             let tag = compiler.target_os_tag(.Wasm32Unknown)
             if m.types[f.reg_types[dst.to_u64()].to_u64()] is .Enum { def } {
-                make_enum(mut out, m, p, f, def, tag.to_u32(), [])?
+                make_enum(mut out, m, p, def, tag.to_u32(), [])?
             } else { constant(mut out, tag.to_u64(), false) }
             dst
         }
@@ -142,8 +91,8 @@ priv fn instruction(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f:
         .LoadPlace { dst, place } | .LendPlace { dst, place } => { load(mut out, m, p, f, place)?; dst }
         .CheckBounds { place, index: pos } => {
             load(mut out, m, p, f, place)?
-            set(mut out, scratch(f))
-            span(mut out, array_id(m, p, compiler.place_ty(f, place))?, scratch(f), reg(f, pos), 1)
+            set(mut out, scratch(p))
+            span(mut out, array_id(m, p, compiler.place_ty(f, place))?, scratch(p), reg(p, pos), 1)
             return
         }
         .SwapPlaces { a, b } => {
@@ -154,16 +103,16 @@ priv fn instruction(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f:
             return
         }
         .StorePlace { place, src } => {
-            get(mut out, reg(f, src))
+            get(mut out, reg(p, src))
             store(mut out, m, p, f, place)?
             return
         }
-        .TakeSlot { dst, slot } => { get(mut out, slot_id(f, slot)); dst }
+        .TakeSlot { dst, slot } => { get(mut out, slot_id(p, slot)); dst }
         // A drop may be conditional on a native ownership flag. A borrowed
         // slot can still be live on the edge where the flag is clear.
         // GC traces locals until overwrite or return. No finalizers here.
         .DropSlot => return
-        .Copy { dst, src } => { get(mut out, reg(f, src)); dst }
+        .Copy { dst, src } => { get(mut out, reg(p, src)); dst }
         // With no interrupts, resource drops or runtime callbacks, unwinding
         // only follows explicit BIR edges. Its previous runtime flag is dead.
         .UnwindBegin | .UnwindEnd => return
@@ -171,14 +120,14 @@ priv fn instruction(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f:
         .MakeArrayRepeat { dst, elem_ty, len, elem } => {
             if owns_buffer(m, elem_ty)? { fail compiler.BodyGap { reason: "repeated mutable element" } }
             let id = element_array(m, p, elem_ty)?
-            get(mut out, reg(f, elem))
+            get(mut out, reg(p, elem))
             constant(mut out, len.to_u64(), false)
             gc(mut out, 6, id)
             fixed_sequence(mut out, id, len.to_u64())
             dst
         }
         .MakeTuple { dst, ty, elems } => {
-            for r in elems { get(mut out, reg(f, r)) }
+            for r in elems { get(mut out, reg(p, r)) }
             if m.types[ty.to_u64()] is .Array { elem, .. } {
                 if elems.len() > 10000 { fail compiler.BodyGap { reason: "large fixed array" } }
                 let id = element_array(m, p, elem)?
@@ -191,35 +140,35 @@ priv fn instruction(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f:
         .LaneOp | .LaneSplat | .LaneBinary | .LaneGet => { lanes(mut out, m, p, f, op)?; return }
         .Unary { dst, ty, op: kind, src } => {
             if m.types[ty.to_u64()] is .Simd { lanes(mut out, m, p, f, op)?; return }
-            unary(mut out, m, ty, kind, reg(f, src))?
+            unary(mut out, m, ty, kind, reg(p, src))?
             dst
         }
         .Binary { dst, operand_ty, op: kind, lhs, rhs } => {
-            binary(mut out, m, f, operand_ty, kind, lhs, rhs, dst)?
+            binary(mut out, m, p, operand_ty, kind, lhs, rhs, dst)?
             dst
         }
         .MakeStruct { dst, struct_hash, fields } => {
-            for r in fields { get(mut out, reg(f, r)) }
+            for r in fields { get(mut out, reg(p, r)) }
             gc(mut out, 0, shape_index(p, struct_hash)?)
             dst
         }
         .MakeEnum { dst, enum_hash, variant_idx, fields } | .ConstructRec { dst, enum_hash, variant_idx, fields } => {
-            make_enum(mut out, m, p, f, enum_hash, variant_idx, fields)?
+            make_enum(mut out, m, p, enum_hash, variant_idx, fields)?
             dst
         }
         .ExtractField { dst, base_ty, base, field_idx } => {
-            get(mut out, reg(f, base))
+            get(mut out, reg(p, base))
             field(mut out, record_index(m, p, base_ty)?, field_idx)
             dst
         }
         .ExtractEnumTag { dst, enum_hash, src } => {
-            get(mut out, reg(f, src))
+            get(mut out, reg(p, src))
             project(mut out, p, enum_hash, 0)?
             if value_type(m, f.reg_types[dst.to_u64()])? == 0x7e { out.push_u8(0xad) }
             dst
         }
         .ExtractEnumField { dst, enum_hash, variant_idx, field_idx, src } => {
-            get(mut out, reg(f, src))
+            get(mut out, reg(p, src))
             project(mut out, p, enum_hash, variant_offset(p, enum_hash, variant_idx)? + field_idx)?
             dst
         }
@@ -256,7 +205,7 @@ priv fn instruction(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f:
             dst
         }
         .Cast { dst, src, src_ty, dst_ty, kind, .. } => {
-            get(mut out, reg(f, src))
+            get(mut out, reg(p, src))
             let .Scalar { scalar } = m.types[dst_ty.to_u64()] else { fail compiler.BodyGap { reason: "cast to non-integer" } }
             let from = value_type(m, src_ty)?
             let to = integer(scalar)?
@@ -279,13 +228,13 @@ priv fn instruction(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f:
         }
         _ => { sequence(mut out, m, p, f, op)?; return }
     }
-    set(mut out, reg(f, dest))
+    set(mut out, reg(p, dest))
 }
 
 priv fn arguments(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, args: Vec<compiler.BirCallArg>) fails { compiler.BodyGap } {
     for arg in args {
         match arg {
-            .ByValue { reg: r, .. } => get(mut out, reg(f, r))
+            .ByValue { reg: r, .. } => get(mut out, reg(p, r))
             .ByPlace { place, .. } => load(mut out, m, p, f, place)?
         }
     }
