@@ -1,8 +1,7 @@
 # Build targets
 
-Pass a short name or an LLVM triple to `--target` on `blood build`, `blood run` or `blood profile`.
-The compiler reads every target from `TARGET_PROFILES` in
-[`compiler/codegen/target_profile.blood`](../compiler/codegen/target_profile.blood).
+For `blood build`, `run` and `profile`, pass `--target` a name or LLVM triple from
+[`TARGET_PROFILES`](../compiler/codegen/target_profile.blood).
 
 ## Supported targets
 
@@ -29,6 +28,8 @@ The compiler reads every target from `TARGET_PROFILES` in
 | `watchos-sim-arm64` | `arm64-apple-watchos10.4-simulator` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
 | `android-arm64` | `aarch64-unknown-linux-android28` | `exe`, `cdylib`, `dylib`, `ir` | Cross-compile (Android NDK API 28+, no `staticlib`) |
 
+[`wasmgc`](../bench/wasm/gc/README.md) is experimental and requires `build --emit cdylib`.
+
 ## Other accepted spellings
 
 - **WebAssembly aliases:** `wasm32` maps to `wasm32-unknown-unknown`; `wasi` and `wasip1` map to `wasm32-wasip1`.
@@ -43,5 +44,5 @@ The compiler reads every target from `TARGET_PROFILES` in
 - Linux musl isolates `c_sources` via `-nostdlibinc -isystem` (`musl-dev`, native musl, or `BLOOD_MUSL_SYSROOT`); `--emit ir` is host-free.
 - Apple app targets (iOS, Mac Catalyst, tvOS, visionOS, watchOS) emit only `staticlib` and `ir`.
 - `dylib` (`--emit dylib`) is a hot-reload image paired with a native `--export-rt` host built by the same Blood version.
-- WebAssembly links (`exe`, `cdylib`; not `ir`) need `wasm32` Clang and `wasm-ld`; on macOS, `brew install llvm lld` or set `BLOOD_CC`/`BLOOD_WASM_LD`.
+- LLVM WebAssembly links (`exe`, `cdylib`; not `ir`) need `wasm32` Clang and `wasm-ld`; on macOS, `brew install llvm lld` or set `BLOOD_CC`/`BLOOD_WASM_LD`.
 - See [`guide/ffi.md`](guide/ffi.md) for C library, Apple SDK and WebAssembly details, and [`windows-bootstrap.md`](windows-bootstrap.md) for Windows builds.

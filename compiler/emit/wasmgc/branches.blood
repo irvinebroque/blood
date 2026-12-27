@@ -1,0 +1,85 @@
+namespace blood.wasmgc
+
+// A forward edge can exit a block directly. Only destinations of backward
+// edges need to be resumable from the loop header. Local zero-initialization
+// selects the entry block on the first trip through the loop.
+priv fn open_blocks(mut out: binfmt.ByteSink, f: compiler.BirFunction, pc: u64) -> Vec<u64> {
+    let count = f.blocks.len()
+    let back: Vec<u64> = []
+    let table: Vec<u64> = []
+    for i in 0..count {
+        for target in compiler.successors(f.blocks[i].term) {
+            let j = target.to_u64()
+            if j > i { continue }
+            if back.is_empty() {
+                back = Vec.filled(count, 0u64)
+                table.push(0)
+            }
+            if j > 0 && back[j] == 0 {
+                back[j] = table.len()
+                table.push(j)
+            }
+        }
+    }
+    if !back.is_empty() { out.push_bytes([3, 0x40, 2, 0x40]) }
+    for _ in 1..count { out.push_bytes([2, 0x40]) }
+    if !back.is_empty() {
+        out.push_bytes([2, 0x40])
+        get(mut out, pc)
+        out.push_u8(0x0e)
+        index(mut out, table.len())
+        for target in table { index(mut out, target) }
+        index(mut out, count)
+        out.push_u8(0x0b)
+    }
+    back
+}
+
+priv fn jump(mut out: binfmt.ByteSink, pc: u64, back: Vec<u64>, from: u64, to: u64, conditional: bool) {
+    if to > from {
+        if !conditional && to == from + 1 { return }
+        out.push_u8(if conditional { 0x0d } else { 0x0c })
+        index(mut out, to - from - 1)
+        return
+    }
+    if conditional { out.push_bytes([4, 0x40]) }
+    constant(mut out, back[to], false)
+    set(mut out, pc)
+    out.push_u8(0x0c)
+    index(mut out, back.len() - from + (if conditional { 1u64 } else { 0u64 }))
+    if conditional { out.push_u8(0x0b) }
+}
+
+priv fn terminate(mut out: binfmt.ByteSink, p: Plan, term: compiler.BirTerminator, back: Vec<u64>, i: u64, updates: Vec<u32>) fails { compiler.BodyGap } {
+    let pc = p.locals.pc
+    match term {
+        .Return { value, .. } => {
+            get(mut out, reg(p, value))
+            for slot in updates { get(mut out, slot_id(p, slot)) }
+            out.push_u8(0x0f)
+        }
+        .Trap => out.push_u8(0)
+        .Interrupt => fail compiler.BodyGap { reason: "interrupt" }
+        .Jump { target } => jump(mut out, pc, back, i, target.to_u64(), false)
+        .Branch { cond, then_bb, else_bb, .. } => {
+            get(mut out, reg(p, cond))
+            if then_bb.to_u64() == i + 1 {
+                out.push_u8(0x45)
+                jump(mut out, pc, back, i, else_bb.to_u64(), true)
+            } else {
+                jump(mut out, pc, back, i, then_bb.to_u64(), true)
+                jump(mut out, pc, back, i, else_bb.to_u64(), false)
+            }
+        }
+        .Switch { discr, discr_ty, cases, default_bb } => {
+            let wide = compiler.bit_width(discr_ty) == 64
+            for c in cases {
+                get(mut out, reg(p, discr))
+                constant(mut out, compiler.canonical_scalar_bits(discr_ty, c.case), wide)
+                out.push_u8(if wide { 0x51 } else { 0x46 })
+                jump(mut out, pc, back, i, c.block.to_u64(), true)
+            }
+            jump(mut out, pc, back, i, default_bb.to_u64(), false)
+        }
+    }
+}

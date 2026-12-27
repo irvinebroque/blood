@@ -1,0 +1,67 @@
+namespace blood.wasmgc
+
+priv fn local_op(move op: compiler.BirOp) -> compiler.BirInst {
+    compiler.BirInst { op, ownership: .None, origin: .None, body_start: 0, body_len: 0 }
+}
+
+priv fn local_block(id: u32, move insts: Vec<compiler.BirInst>, move term: compiler.BirTerminator) -> compiler.BirBlock {
+    compiler.BirBlock { id, insts, term, label: "", loop_origin: .None }
+}
+
+priv fn local_function(move reg_types: Vec<u32>, move blocks: Vec<compiler.BirBlock>) -> compiler.BirFunction {
+    compiler.BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None, params: [], return_type: 0,
+        slots: [], reg_types, blocks, uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+    }
+}
+
+test "a copy chain needs two alternating locals regardless of length" {
+    let m = compiler.empty_module()
+    m.types = [.Bool]
+    for n in [2u64, 3u64, 128u64, 512u64] {
+        let ops: Vec<compiler.BirInst> = [local_op(.Const { dst: 0, value: .Bool { value: true } })]
+        for i in 1..n { ops.push(local_op(.Copy { dst: i.to_u32(), src: (i - 1).to_u32() })) }
+        let f = local_function(Vec.filled(n, 0u32), [local_block(0, ops, .Return { value: (n - 1).to_u32(), origin: .None })])
+        let layout = allocate_locals(m, f, Map.new(), [])?
+        assert layout.types.len() == 2
+        for i in 1..n { assert layout.index[i] != layout.index[i - 1] }
+    }
+}
+
+test "entry values survive the back edge and inout slots survive every return" {
+    let m = compiler.empty_module()
+    m.types = [.Bool]
+    let f = local_function([0, 0, 0], [
+        local_block(0, [local_op(.LoadPlace { dst: 0, place: compiler.BirPlace { root: 0, projections: [] } })],
+            .Branch { cond: 0, then_bb: 1, else_bb: 2, weights: .None }),
+        local_block(1, [local_op(.Const { dst: 1, value: .Bool { value: false } })], .Jump { target: 0 }),
+        local_block(2, [local_op(.Const { dst: 2, value: .Bool { value: true } })], .Return { value: 2, origin: .None }),
+    ])
+    f.params.push(compiler.BirParam { name: "p", slot: 0, ty: 0, convention: .Inout })
+    f.slots.push(compiler.BirSlot { id: 0, name: "p", ty: 0, kind: .ParamInout })
+    let loop_only = allocate_locals(m, f, Map.new(), [])?
+    assert loop_only.index[3] != loop_only.index[1]
+    assert loop_only.index[3] == loop_only.index[2]
+    let updated = allocate_locals(m, f, Map.new(), [0])?
+    assert updated.index[3] != updated.index[2]
+    f.blocks[1].term = .Jump { target: 3 }
+    assert (try local_lives(f, [])) is .Err
+}
+
+test "local reuse follows the emitted Wasm type" {
+    let m = compiler.empty_module()
+    m.types = [.Bool, .Scalar { scalar: .U32 }, .Scalar { scalar: .U64 }]
+    let f = local_function([0, 1, 2], [local_block(0, [
+        local_op(.Const { dst: 0, value: .Bool { value: false } }),
+        local_op(.Const { dst: 1, value: .Scalar { scalar: .U32, bits: 7 } }),
+        local_op(.Const { dst: 2, value: .Scalar { scalar: .U64, bits: 8 } }),
+    ], .Return { value: 0, origin: .None })])
+    let layout = allocate_locals(m, f, Map.new(), [])?
+    assert layout.types.len() == 3
+    f.blocks[0].term = .Return { value: 2, origin: .None }
+    f.return_type = 2
+    let disjoint = allocate_locals(m, f, Map.new(), [])?
+    assert disjoint.types.len() == 2
+    assert disjoint.index[0] == disjoint.index[1]
+    assert disjoint.index[1] != disjoint.index[2]
+}

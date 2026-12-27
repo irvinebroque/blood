@@ -1,0 +1,75 @@
+namespace blood.wasmgc
+
+// A closed module knows every possible target. Encode an environment as a
+// tagged record per signature, then call each lifted body with its captures
+// after the explicit arguments. No host function table is involved.
+priv fn callable_key(m: compiler.BirModule, p: Plan, ty: u32) -> ShapeKey {
+    for key in p.shapes.keys_view() {
+        if key is .Callable(other) && (compiler.same_bir_ty(m, ty, other) || compiler.read_callable_pair(m, ty, other)) { return key }
+    }
+    .Callable(ty)
+}
+
+priv fn add_target(m: compiler.BirModule, mut p: Plan, f: compiler.BirFunction, dst: u32, code: u32, fields: Vec<u32>) {
+    let key = callable_key(m, p, base_type(m, f.reg_types[dst.to_u64()]).to_u32())
+    let shape = p.shapes.get_cloned(key) ?? Shape {}
+    if shape.targets.contains(code) { return }
+    shape.targets.push(code)
+    shape.starts.push(shape.fields.len())
+    for ty in fields { shape.fields.push(ty) }
+    p.shapes.insert(key, shape)
+}
+
+priv fn callable_id(m: compiler.BirModule, p: Plan, f: compiler.BirFunction, r: u32) -> u64 fails { compiler.BodyGap } {
+    let ty = base_type(m, f.reg_types[r.to_u64()]).to_u32()
+    p.shapes.index_of_opt(callable_key(m, p, ty)) ?? fail compiler.BodyGap { reason: "unknown closure signature $ty" }
+}
+
+priv fn make_callable(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, dst: u32, code: u32, captures: Vec<compiler.BirCallArg>) fails { compiler.BodyGap } {
+    let id = callable_id(m, p, f, dst)?
+    let shape = p.shapes.values_view()[id]
+    for k in 0..shape.targets.len() {
+        if shape.targets[k] != code { continue }
+        constant(mut out, k, false)
+        for i in 0..shape.fields.len() {
+            if i == shape.starts[k] { arguments(mut out, m, p, f, captures)? }
+            if i >= shape.starts[k] && i - shape.starts[k] < captures.len() { continue }
+            let ty = value_type(m, shape.fields[i])?
+            if ty == 0x6d { null_value(mut out, m, p, shape.fields[i])? }
+            else { constant(mut out, 0, ty == 0x7e) }
+        }
+        gc(mut out, 0, id)
+        return
+    }
+    fail compiler.BodyGap { reason: "unknown closure target" }
+}
+
+priv fn call_function(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, dst: u32, callee: u32, args: Vec<compiler.BirCallArg>) fails { compiler.BodyGap } {
+    let id = callable_id(m, p, f, callee)?
+    let shape = p.shapes.values_view()[id]
+    for arg in args {
+        if arg is .ByPlace { convention: .Inout, .. } || arg is .ByValue { convention: .Inout, .. } {
+            fail compiler.BodyGap { reason: "mutable closure argument" }
+        }
+    }
+    out.push_bytes([2, 0x40])
+    for k in 0..shape.targets.len() {
+        get(mut out, reg(p, callee))
+        cast_ref(mut out, id)
+        field(mut out, id, 0)
+        constant(mut out, k, false)
+        out.push_bytes([0x46, 4, 0x40])
+        arguments(mut out, m, p, f, args)?
+        let end = if k + 1 < shape.starts.len() { shape.starts[k + 1] } else { shape.fields.len() }
+        for i in shape.starts[k]..end {
+            get(mut out, reg(p, callee))
+            cast_ref(mut out, id)
+            field(mut out, id, i + 1)
+        }
+        out.push_u8(0x10)
+        index(mut out, p.functions.get(shape.targets[k]) ?? fail compiler.BodyGap { reason: "unknown function" })
+        set(mut out, reg(p, dst))
+        out.push_bytes([0x0c, 1, 0x0b])
+    }
+    out.push_bytes([0, 0x0b])
+}

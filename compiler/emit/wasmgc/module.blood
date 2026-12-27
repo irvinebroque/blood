@@ -1,0 +1,195 @@
+namespace blood.wasmgc
+
+/// Link the checked closure using wasm32 language semantics, then emit only
+/// the requested library roots and their callees, without a linear runtime.
+pub fn compile(prog: blood.query.ClosedBundle, native: blood.emit.NativeLinkSpec) -> Vec<u8> fails { compiler.BodyGap } {
+    if prog.const_trap is .Trapped { fail compiler.BodyGap { reason: "constant trap" } }
+    let units: Vec<blood.link.LinkUnit> = [u.unit.clone() for u in prog.units]
+    units.sort_by { x, y => if blood.hash_before(x.id, y.id) { .Less } else if x.id == y.id { .Equal } else { .Greater } }
+    let consts: Vec<blood.Baked> = [c.baked.clone() for c in prog.consts]
+    let runtime: Vec<blood.link.RtBinding> = [blood.link.RtBinding { name: r.name.clone(), id: prog.units[r.unit_index].content } for r in prog.runtime]
+    let linked = try {
+        blood.link.link_bir_named(units, prog.sigs, consts, [], runtime, prog.target, .Library, .None, .AllowWithProof, .Refuse)?
+    } catch {
+        compiler.InvalidBir { rule } => fail compiler.BodyGap { reason: "invalid BIR: rule ${compiler.rule_code(rule)}" }
+        std.Malformed { at } => fail compiler.BodyGap { reason: "malformed BIR at $at" }
+        blood.link.RtMissing { names, .. } => fail compiler.BodyGap { reason: "missing runtime: ${std.text.join(names, ", ")}" }
+        blood.Unsupported { rule, .. } => fail compiler.BodyGap { reason: "link rule $rule" }
+        _ => ?
+    }
+    let roots = Set.new<u32>()
+    let indices = blood.link.hash_rows(linked.row_hashes)
+    let entries: Vec<u64> = []
+    match prog.entry {
+        .Main { entry_unit, .. } => entries.push(entry_unit)
+        .Exports { exports } => for e in exports {
+            entries.push(prog.unit_by_id.get(e.unit_id) ?? fail compiler.BodyGap { reason: "unknown export" })
+        }
+        .Tests => fail compiler.BodyGap { reason: "expected a library" }
+    }
+    for unit in entries {
+        let id = indices.get(prog.units[unit].unit.id) ?? fail compiler.BodyGap { reason: "missing export" }
+        let _ = roots.insert(id)
+    }
+    if !native.c_sources.is_empty() || !native.inputs.native_objs.is_empty() || !native.inputs.libs.is_empty() || !native.inputs.frameworks.is_empty() {
+        fail compiler.BodyGap { reason: "native link inputs" }
+    }
+    for flag in native.inputs.ld_flags {
+        if flag != "--allow-undefined" { fail compiler.BodyGap { reason: "unsupported linker option $flag" } }
+    }
+    let entry: Option<str> = match prog.entry { .Main { name, .. } => .Some(name.clone()), _ => .None }
+    encode(linked.wire.module, roots, native.inputs.ld_flags.contains("--allow-undefined"), entry)?
+}
+
+priv fn reachable(m: compiler.BirModule, roots: Set<u32>) -> Vec<u64> fails { compiler.BodyGap } {
+    let indices = Map.new<u32, u64>()
+    let work: Vec<u64> = []
+    let compare = text_compare_def(m)
+    for i in 0..m.functions.len() {
+        let row = m.functions[i]
+        indices.insert(row.def, i)
+        if roots.contains(row.def) { work.push(i) }
+    }
+    if work.is_empty() { fail compiler.BodyGap { reason: "no exported functions" } }
+    if work.len() != roots.len() { fail compiler.BodyGap { reason: "missing exported function body" } }
+    // Linked rows can move with the workspace. Pop roots by export name so
+    // function and type indices follow the same traversal after relocation.
+    work.sort_by { a, b =>
+        let left = m.functions[a].function.export_name ?? ""
+        let right = m.functions[b].function.export_name ?? ""
+        right.cmp(left)
+    }
+    let seen = Set.new<u64>()
+    let rows: Vec<u64> = []
+    while !work.is_empty() {
+        let i = work.pop() ?? break
+        if !seen.insert(i) { continue }
+        rows.push(i)
+        if compare is .Some(def) && m.functions[i].def == def { continue }
+        for b in m.functions[i].function.blocks {
+            for ins in b.insts {
+                let callee = match ins.op {
+                    .Call { callee, .. } => callee
+                    .MakeFn { code, .. } | .MakeStackFn { code, .. } => code
+                    _ => continue
+                }
+                work.push(indices.get(callee) ?? fail compiler.BodyGap { reason: "absent callee $callee" })
+            }
+        }
+    }
+    rows
+}
+
+priv fn encode(m: compiler.BirModule, roots: Set<u32>, allow_imports: bool, entry: Option<str>) -> Vec<u8> fails { compiler.BodyGap } {
+    let rows = reachable(m, roots)?
+    let p = discover(m, rows)?
+    for i in rows {
+        if !roots.contains(m.functions[i].def) { continue }
+        let f = m.functions[i].function
+        if f.export_name is .None && !owned_packet(m, f) {
+            fail compiler.BodyGap { reason: "a named WasmGC entry requires ([u8]) -> buf<u8>" }
+        }
+        if packet_export(m, f) || owned_packet(m, f) { p.packets = true }
+    }
+    let helpers = if p.packets { packet_names().len() } else { 0u64 }
+    if !allow_imports && !p.imports.is_empty() { fail compiler.BodyGap { reason: "imports require --allow-undefined" } }
+    let types = binfmt.ByteSink.new()
+    let imports = binfmt.ByteSink.new()
+    let funcs = binfmt.ByteSink.new()
+    let exports = binfmt.ByteSink.new()
+    let code = binfmt.ByteSink.new()
+    let heap_count = p.shapes.len() + (if p.narrow_words { 8u64 } else if p.references { 6u64 } else if p.sequences { 4u64 } else { 0u64 })
+    // One recursive group lets nominal types refer to later definitions or themselves.
+    let groups = if p.shapes.is_empty() { 0u64 } else { 1u64 }
+    index(mut types, groups + heap_count - p.shapes.len() + p.imports.len() + rows.len() + helpers + p.copies.len())
+    if !p.shapes.is_empty() {
+        types.push_u8(0x4e)
+        index(mut types, p.shapes.len())
+    }
+    for shape in p.shapes.values_view() {
+        types.push_u8(0x5f)
+        let tag = !shape.starts.is_empty()
+        index(mut types, shape.fields.len() + (if tag { 1u64 } else { 0u64 }))
+        if tag { types.push_bytes([0x7f, 0]) }
+        for ty in shape.fields {
+            write_type(mut types, m, p, ty)?
+            types.push_u8(if shape.cell { 1 } else { 0 })
+        }
+    }
+    if p.sequences {
+        sequence_type(mut types, p.shapes.len(), 0x7e)
+        sequence_type(mut types, p.shapes.len() + 2, 0x78)
+        if p.references || p.narrow_words { sequence_type(mut types, p.shapes.len() + 4, 0x6d) }
+        if p.narrow_words { sequence_type(mut types, p.shapes.len() + 6, 0x7f) }
+    }
+    index(mut imports, p.imports.len())
+    for i in 0..p.imports.len() {
+        let sig = p.imports.values_view()[i]
+        let fn_type = signature(sig)?
+        types.push_bytes(fn_type.view())
+        blob(mut imports, "env")
+        blob(mut imports, sig.symbol)
+        imports.push_u8(0)
+        index(mut imports, heap_count + i)
+    }
+    index(mut funcs, rows.len() + helpers + p.copies.len())
+    index(mut exports, roots.len() + helpers)
+    index(mut code, rows.len() + helpers + p.copies.len())
+    let names = Set.new<str>()
+    let compare = text_compare_def(m)
+    for i in 0..rows.len() {
+        let row = m.functions[rows[i]]
+        let f = row.function
+        let exported = roots.contains(row.def)
+        let owned = exported && owned_packet(m, f)
+        let packet = owned || (exported && packet_export(m, f))
+        let id = p.imports.len() + i
+        types.push_u8(0x60)
+        index(mut types, f.params.len())
+        for param in f.params {
+            if param.convention is .Inout && !packet {
+                let ty = m.types[param.ty.to_u64()]
+                if exported || (!(ty is .Slice) && !writeback(m, param.ty)) { fail compiler.BodyGap { reason: "unsupported mutable parameter" } }
+            }
+            parameter(mut types, m, p, param.ty, exported && !packet)?
+        }
+        let updates = writebacks(m, f)
+        index(mut types, 1 + updates.len())
+        parameter(mut types, m, p, f.return_type, exported && !owned)?
+        for slot in updates { write_type(mut types, m, p, f.slots[slot.to_u64()].ty)? }
+        index(mut funcs, heap_count + id)
+        if exported {
+            let name = f.export_name ?? (entry ?? fail compiler.BodyGap { reason: "expected @export" })
+            if !names.insert(name.clone()) { fail compiler.BodyGap { reason: "duplicate export $name" } }
+            blob(mut exports, name)
+            exports.push_u8(0)
+            index(mut exports, id)
+        }
+        if compare is .Some(def) && row.def == def {
+            let direct = text_compare_body(m, p, f)?
+            blob(mut code, direct.view())
+            continue
+        }
+        let body = function_body(m, mut p, f, updates) catch {
+            compiler.BodyGap { reason } => {
+                for n in m.names {
+                    if n.def == row.def { fail compiler.BodyGap { reason: "${n.name}: $reason" } }
+                }
+                fail compiler.BodyGap { reason }
+            }
+        }
+        blob(mut code, body.view())
+    }
+    copy_helpers(mut types, mut funcs, mut code, m, p, heap_count)?
+    if p.packets {
+        packet_helpers(mut types, mut funcs, mut exports, mut code, names, p.imports.len() + rows.len() + p.copies.len(), heap_count, p.shapes.len() + 2)?
+    }
+    let out = binfmt.ByteSink.new()
+    out.push_bytes([0, 97, 115, 109, 1, 0, 0, 0])
+    section(mut out, 1, types)
+    if !p.imports.is_empty() { section(mut out, 2, imports) }
+    section(mut out, 3, funcs)
+    section(mut out, 7, exports)
+    section(mut out, 10, code)
+    out.into_vec()
+}

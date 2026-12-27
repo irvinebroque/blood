@@ -1,0 +1,33 @@
+namespace blood.wasmgc
+
+// A Cell address is only a handle to the mutable object. Never give a
+// numeric meaning to that handle or let it escape via a scalar register.
+priv fn cell_handles(m: compiler.BirModule, p: Plan, f: compiler.BirFunction) -> Map<u32, u32> fails { compiler.BodyGap } {
+    let cells = Map.new<u32, u32>()
+    for block in f.blocks {
+        for inst in block.insts {
+            if inst.op is .AtomicAddr { dst, place } {
+                let ty = compiler.place_ty(f, place)
+                let id = record_index(m, p, ty)?
+                if !p.shapes.values_view()[id].cell { fail compiler.BodyGap { reason: "non-cell address" } }
+                cells.insert(dst, ty)
+            }
+        }
+    }
+    if cells.is_empty() { return cells }
+    let reads: Vec<u32> = []
+    for block in f.blocks {
+        for inst in block.insts {
+            match inst.op {
+                .CellLoad => ()
+                .CellStore { val, .. } => reads.push(val)
+                _ => compiler.op_push_reads(inst.op, mut reads)
+            }
+        }
+        compiler.BirIds.push_reads(block.term, mut reads)
+    }
+    for r in reads {
+        if cells.contains(r) { fail compiler.BodyGap { reason: "escaping cell address" } }
+    }
+    cells
+}

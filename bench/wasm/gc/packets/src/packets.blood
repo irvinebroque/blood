@@ -1,0 +1,155 @@
+namespace packets
+
+@derive(bind.Pack)
+pub struct Message { id: i64, text: str }
+
+@export("roundtrip")
+pub fn roundtrip(input: [u8], mut output: [u8]) -> i32 {
+    let message: Message = try {
+        let reader = bind.reader_with_limit(input, 65536)?
+        let value: Message = bind.Pack.unpack(input, mut reader)?
+        bind.finished(input, reader)?
+        value
+    } catch {
+        Malformed { .. } | bind.TooLarge { .. } => return -1
+    }
+    let bytes = std.buf.new<u8>()
+    message.pack(mut bytes)
+    if bytes.len() > output.len() { return -2 }
+    std.slice.copy_bytes(mut output, bytes.view_of()).to_i32()
+}
+
+@export("snapshot")
+pub fn snapshot(input: [u8], mut output: [u8]) -> i32 {
+    if input.len() < 2 || output.len() < input.len() { return -1 }
+    let n = std.slice.copy_bytes(mut output, input)
+    let text = std.bytes.to_str(output[1..n]) catch { Malformed { .. } => return -1 }
+    output[1] = 0
+    text.byte(0).to_i32()
+}
+
+@export("same")
+pub fn same(i: u64, j: u64, count: u64) -> i32 {
+    let text = "aλxλaλaλ"
+    if text[i..i + count] == text[j..j + count] { 1 } else { 0 }
+}
+
+@export("copies")
+pub fn copies(size: u64, pos: u64) -> i64 {
+    let labels: Vec<str> = []
+    let flags: Vec<bool> = []
+    let messages: Vec<Message> = []
+    for i in 0..size {
+        let flag = i % 3 == 0
+        let label = if flag { "λ" } else { "x" }
+        labels.push(label.clone())
+        flags.push(flag)
+        messages.push(Message { id: i.to_i64(), text: label.clone() })
+    }
+    let saved = labels.clone()
+    let mask = flags.clone()
+    let items = messages.clone()
+    labels[pos] = "changed"
+    flags[pos] = !flags[pos]
+    messages[pos] = Message { id: -1, text: "changed" }
+    labels.push("extra")
+    if saved.len() != size || saved[pos] != items[pos].text || mask[pos] != (saved[pos] == "λ") { return -2 }
+    if saved[pos] == labels[pos] || mask[pos] == flags[pos] || items[pos].id == messages[pos].id { return -3 }
+    items[pos].id * 2 + (if mask[pos] { 1 } else { 0 })
+}
+
+priv struct Group { labels: Vec<str>, count: u64 }
+
+priv fn append(mut labels: Vec<str>) {
+    labels.push("new")
+}
+
+@export("nested")
+pub fn nested(size: u64, pos: u64) -> u64 {
+    let groups: Vec<Group> = []
+    for i in 0..size { groups.push(Group { labels: ["old"], count: i }) }
+    let saved = groups.clone()
+    append(mut groups[pos].labels)
+    groups[pos].count = groups[pos].labels.len()
+    if saved[pos].labels.len() != 1 || groups[pos].labels[1] != "new" { return 0 }
+    saved[pos].count * 10 + groups[pos].count
+}
+
+@export("members")
+pub fn members(size: u64, step: u64) -> u64 {
+    let ids = Set.new<u64>()
+    for i in 0..size { ids.insert(i) }
+    let saved = ids.clone()
+    for i in 0..size {
+        if i % step == 0 && !ids.remove(i) { return 0 }
+    }
+    let total = 0u64
+    for i in 0..size {
+        if !saved.contains(i) { return 0 }
+        if ids.contains(i) { total += i + 1 }
+    }
+    total
+}
+
+priv const MASK: [u8; 4] = [255, 16, 0, 128]
+
+@export("fixed")
+pub fn fixed(index: u64) -> u64 {
+    let data = MASK
+    let saved = data.clone()
+    data[index] = 7
+    saved[index].to_u64() * 10 + data[index].to_u64()
+}
+
+@export("high")
+@budget(max_heap_allocs: 0)
+pub fn high(x: u64, y: u64) -> u64 { x.mul_hi(y) }
+
+@export("batch")
+pub fn batch(input: [u8], mut output: [u8]) -> i32 {
+    let messages: Vec<Message> = try {
+        let reader = bind.reader_with_limit(input, 65536)?
+        let value: Vec<Message> = bind.Pack.unpack(input, mut reader)?
+        bind.finished(input, reader)?
+        value
+    } catch { Malformed { .. } | bind.TooLarge { .. } => return -1 }
+    if messages.len() > output.len() { return -2 }
+    let previous: Option<str> = .None
+    for i in 0..messages.len() {
+        let current = Option.Some(messages[i].text.clone())
+        output[i] = if previous == current { 1 } else { 0 }
+        previous = move current
+    }
+    messages.len().to_i32()
+}
+
+@derive(std.Json)
+priv struct Page {
+    rows: Vec<Vec<str>>
+    limit: u64
+    name: str
+}
+
+priv fn valid(page: Page) -> bool {
+    if page.rows.is_empty() || page.limit == 0 || page.limit > 100 { return false }
+    let names = [row[0].clone() for row in page.rows if !row.is_empty()]
+    names.any(|name| name == page.name)
+}
+
+priv fn replace_count(cell: std.cell.Cell<u64>, name: str) {
+    cell.set(std.utf16.utf8_to_utf16(name).len())
+}
+
+@export("page")
+pub fn page(input: [u8], mut output: [u8]) -> i32 {
+    let value = std.json.decode_bytes<Page>(input) catch { std.json.Bad { .. } => return -1 }
+    if !valid(value) { return -2 }
+    let count = std.cell.Cell.new(0u64)
+    replace_count(count, value.name)
+    let copy = value.rows.clone()
+    copy[0].push(value.name.clone())
+    copy[0].sort_by { a, b => a.cmp(b) }
+    let encoded = std.json.encode(Page { rows: [value.rows[0].clone(), copy[0].clone()], limit: count.get(), name: value.name.clone() })
+    if encoded.len() > output.len() { return -3 }
+    std.slice.copy_bytes(mut output, encoded).to_i32()
+}

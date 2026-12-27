@@ -1,0 +1,4 @@
+Package {
+    name: "packets"
+    ffi: Ffi { symbols: ["roundtrip", "snapshot", "same", "copies", "batch", "nested", "members", "high", "fixed", "page"] }
+}

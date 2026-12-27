@@ -1,0 +1,152 @@
+namespace blood.wasmgc
+
+priv fn element_array(m: compiler.BirModule, p: Plan, elem: u32) -> u64 fails { compiler.BodyGap } {
+    match m.types[base_type(m, elem)] {
+        .Scalar { scalar: .I64 } | .Scalar { scalar: .U64 } => p.shapes.len()
+        .Scalar { scalar: .U8 } | .Bool => p.shapes.len() + 2
+        .Unit | .Scalar { scalar: .U16 } | .Scalar { scalar: .I16 } | .Scalar { scalar: .U32 } | .Scalar { scalar: .I32 } => p.shapes.len() + 6
+        .Slice | .Buf | .Array | .Str | .Struct | .Enum | .Tuple => p.shapes.len() + 4
+        _ => fail compiler.BodyGap { reason: "unsupported buffer element $elem" }
+    }
+}
+
+priv fn array_id(m: compiler.BirModule, p: Plan, ty: u32) -> u64 fails { compiler.BodyGap } {
+    match m.types[base_type(m, ty)] {
+        .Str | .Simd { lane: .I8, .. } | .Simd { lane: .U8, .. } => p.shapes.len() + 2
+        .Simd { lane: .U16, .. } | .Simd { lane: .I16, .. } | .Simd { lane: .U32, .. } => p.shapes.len() + 6
+        .Buf { elem } | .Slice { elem } | .Array { elem, .. } => element_array(m, p, elem)?
+        _ => fail compiler.BodyGap { reason: "expected a sequence descriptor" }
+    }
+}
+
+priv fn check_size(mut out: binfmt.ByteSink, local: u64) {
+    get(mut out, local)
+    constant(mut out, 0xffffffff, true)
+    out.push_u8(0x56)
+    guard(mut out)
+}
+
+priv fn size32(mut out: binfmt.ByteSink, local: u64) {
+    get(mut out, local)
+    out.push_u8(0xa7)
+}
+
+priv fn span(mut out: binfmt.ByteSink, id: u64, src: u64, pos: u64, count: u64) {
+    check_size(mut out, pos)
+    get(mut out, pos)
+    constant(mut out, count, true)
+    out.push_u8(0x7c)
+    get(mut out, src)
+    length(mut out, id)
+    out.push_u8(0x56)
+    guard(mut out)
+}
+
+priv fn write_at(mut out: binfmt.ByteSink, id: u64, src: u64, pos: u64, value: u64) {
+    span(mut out, id, src, pos, 1)
+    address(mut out, id, src, pos)
+    get(mut out, value)
+    gc(mut out, 14, id)
+}
+
+priv fn load_le(mut out: binfmt.ByteSink, id: u64, src: u64, pos: u64, wide: bool) {
+    let width = if wide { 8u64 } else { 4u64 }
+    span(mut out, id, src, pos, width)
+    for i in 0..width {
+        address(mut out, id, src, pos)
+        constant(mut out, i, false)
+        out.push_u8(0x6a)
+        gc(mut out, 13, id)
+        if wide { out.push_u8(0xad) }
+        if i != 0 {
+            constant(mut out, i * 8, wide)
+            out.push_u8(if wide { 0x86 } else { 0x74 })
+            out.push_u8(if wide { 0x84 } else { 0x72 })
+        }
+    }
+}
+
+priv fn store_le(mut out: binfmt.ByteSink, id: u64, dst: u64, pos: u64, value: u64, word: compiler.WordWidth) {
+    let width: u64 = match word { .U16 => 2, .U32 => 4, .U64 => 8 }
+    span(mut out, id, dst, pos, width)
+    for i in 0..width {
+        address(mut out, id, dst, pos)
+        constant(mut out, i, false)
+        out.push_u8(0x6a)
+        get(mut out, value)
+        constant(mut out, i * 8, width == 8)
+        if width == 8 { out.push_bytes([0x88, 0xa7]) } else { out.push_u8(0x76) }
+        gc(mut out, 14, id)
+    }
+}
+
+// Truncation only shortens the visible range. Byte growth can expose the
+// spare range again without replacing the descriptor held by the caller.
+priv fn resize(mut out: binfmt.ByteSink, id: u64, tmp: u64, size: u64, grow: bool) {
+    get(mut out, size)
+    get(mut out, tmp)
+    length(mut out, id)
+    out.push_u8(if grow { 0x56 } else { 0x54 })
+    out.push_bytes([4, 0x40])
+    get(mut out, tmp)
+    cast_ref(mut out, id + 1)
+    size32(mut out, size)
+    gc(mut out, 5, id + 1)
+    index(mut out, 2)
+    out.push_u8(0x0b)
+}
+
+priv fn grow_buffer(mut out: binfmt.ByteSink, id: u64, tmp: u64, used: u64, size: u64) {
+    span(mut out, id, tmp, used, 0)
+    check_size(mut out, size)
+    size32(mut out, size)
+    part(mut out, id, tmp, 0)
+    out.push_bytes([0xfb, 15, 0x4b, 4, 0x40])
+    size32(mut out, size)
+    gc(mut out, 7, id)
+    set(mut out, tmp + 1)
+    get(mut out, tmp + 1)
+    cast_ref(mut out, id)
+    constant(mut out, 0, false)
+    copy_data(mut out, id, tmp)
+    get(mut out, tmp)
+    cast_ref(mut out, id + 1)
+    get(mut out, tmp + 1)
+    cast_ref(mut out, id)
+    gc(mut out, 5, id + 1)
+    index(mut out, 0)
+    out.push_u8(0x0b)
+    resize(mut out, id, tmp, size, true)
+}
+
+priv fn copy_span(mut out: binfmt.ByteSink, id: u64, dst: u64, at: u64, src: u64, from: u64, count: u64) {
+    span(mut out, id, dst, at, 0)
+    span(mut out, id, src, from, 0)
+    check_size(mut out, count)
+    get(mut out, from)
+    get(mut out, count)
+    out.push_u8(0x7c)
+    get(mut out, src)
+    length(mut out, id)
+    out.push_u8(0x56)
+    guard(mut out)
+    // array.copy checks the owner's capacity and handles overlapping ranges.
+    address(mut out, id, dst, at)
+    address(mut out, id, src, from)
+    size32(mut out, count)
+    gc(mut out, 17, id)
+    index(mut out, id)
+    size32(mut out, at)
+    size32(mut out, count)
+    out.push_u8(0x6a)
+    set(mut out, dst + 2)
+    get(mut out, dst + 2)
+    part(mut out, id, dst, 2)
+    out.push_bytes([0x4b, 4, 0x40])
+    get(mut out, dst)
+    cast_ref(mut out, id + 1)
+    get(mut out, dst + 2)
+    gc(mut out, 5, id + 1)
+    index(mut out, 2)
+    out.push_u8(0x0b)
+}

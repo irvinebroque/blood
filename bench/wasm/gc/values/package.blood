@@ -1,0 +1,8 @@
+Package {
+    name: "values"
+    ffi: Ffi { symbols: [
+        "tree", "vector", "text", "identity", "prefix", "difference", "unsigned_sum", "countdown", "rows",
+        "mul_i32", "div_i32", "rem_i32", "neg_i32", "mul_u32", "div_u32", "rem_u32",
+        "mul_i64", "div_i64", "rem_i64", "neg_i64", "mul_u64", "div_u64", "rem_u64",
+    ] }
+}

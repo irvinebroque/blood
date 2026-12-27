@@ -1,0 +1,110 @@
+namespace values
+priv enum Tree { Leaf { n: i64 }, Pair { a: Tree, b: Tree } }
+priv fn sum(t: Tree) -> i64 {
+    match t {
+        .Leaf { n } => n
+        .Pair { a, b } => sum(a) + sum(b)
+    }
+}
+@export("tree")
+pub fn tree(x: i64) -> i64 {
+    let t = Tree.Pair { a: Tree.Leaf { n: x }, b: Tree.Leaf { n: 7 } }
+    sum(t)
+}
+priv fn first(xs: [i64]) -> i64 { xs[0] }
+@export("vector")
+pub fn vector(x: i64) -> i64 {
+    let v: Vec<i64> = []
+    v.push(5)
+    v.push(x)
+    first(v[1..v.len()])
+}
+@export("text")
+pub fn text(i: u64) -> u64 {
+    let t = std.text.concat("xλ", "A")
+    let s = t[1..t.len()]
+    s.byte(i).to_u64()
+}
+
+@export("identity")
+pub fn identity(x: i64) -> i64 { x }
+
+@export("prefix")
+pub fn prefix(end: u64) -> u64 {
+    let t = "aλB"
+    t[0..end].len()
+}
+
+@export("difference")
+pub fn difference(x: i64, y: i64) -> i64 { x - y }
+
+@export("unsigned_sum")
+pub fn unsigned_sum(x: u64, y: u64) -> u64 { x + y }
+
+@export("countdown")
+pub fn countdown(x: i32) -> i32 {
+    let i = x
+    while i > 0 { i -= 1 }
+    i
+}
+
+@export("mul_i32")
+pub fn mul_i32(x: i32, y: i32) -> i32 { x * y }
+
+@export("div_i32")
+pub fn div_i32(x: i32, y: i32) -> i32 { x / y }
+
+@export("rem_i32")
+pub fn rem_i32(x: i32, y: i32) -> i32 { x % y }
+
+@export("neg_i32")
+pub fn neg_i32(x: i32) -> i32 { -x }
+
+@export("mul_u32")
+pub fn mul_u32(x: u32, y: u32) -> u32 { x * y }
+
+@export("div_u32")
+pub fn div_u32(x: u32, y: u32) -> u32 { x / y }
+
+@export("rem_u32")
+pub fn rem_u32(x: u32, y: u32) -> u32 { x % y }
+
+@export("mul_i64")
+pub fn mul_i64(x: i64, y: i64) -> i64 { x * y }
+
+@export("div_i64")
+pub fn div_i64(x: i64, y: i64) -> i64 { x / y }
+
+@export("rem_i64")
+pub fn rem_i64(x: i64, y: i64) -> i64 { x % y }
+
+@export("neg_i64")
+pub fn neg_i64(x: i64) -> i64 { -x }
+
+@export("mul_u64")
+pub fn mul_u64(x: u64, y: u64) -> u64 { x * y }
+
+@export("div_u64")
+pub fn div_u64(x: u64, y: u64) -> u64 { x / y }
+
+@export("rem_u64")
+pub fn rem_u64(x: u64, y: u64) -> u64 { x % y }
+
+priv fn add_row(mut total: i64, width: i32) {
+    let j = width
+    while j > 0 {
+        if j % 2 == 0 { total += 2 } else { total += 1 }
+        j -= 1
+    }
+}
+
+@export("rows")
+pub fn rows(n: i32, seed: i64) -> i64 {
+    let total = seed
+    let i = n
+    while i > 0 {
+        add_row(mut total, i)
+        i -= 1
+    }
+    total
+}

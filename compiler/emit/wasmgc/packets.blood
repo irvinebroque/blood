@@ -1,0 +1,70 @@
+namespace blood.wasmgc
+
+priv fn is_byte(m: compiler.BirModule, ty: u32) -> bool { m.types[ty.to_u64()] is .Scalar { scalar: .U8 } }
+
+priv fn byte_slice(m: compiler.BirModule, ty: u32) -> bool {
+    m.types[ty.to_u64()] is .Slice { elem } && is_byte(m, elem)
+}
+
+priv fn packet_import(sig: compiler.CSignature) -> bool {
+    sig.params.len() == 2 && sig.params[0] is .Slice { writable: false }
+        && sig.params[1] is .Slice { writable: true } && sig.ret is .Int { scalar: .I32 }
+}
+
+priv fn owned_packet(m: compiler.BirModule, f: compiler.BirFunction) -> bool {
+    f.params.len() == 1 && byte_slice(m, f.params[0].ty) && f.params[0].convention is .Read
+        && m.types[f.return_type.to_u64()] is .Buf { elem } && is_byte(m, elem)
+}
+
+priv fn packet_export(m: compiler.BirModule, f: compiler.BirFunction) -> bool {
+    f.params.len() == 2 && byte_slice(m, f.params[0].ty) && byte_slice(m, f.params[1].ty)
+        && f.params[0].convention is .Read && f.params[1].convention is .Inout
+        && m.types[f.return_type.to_u64()] is .Scalar { scalar: .I32 }
+}
+
+priv fn packet_names() -> Vec<str> {
+    ["blood_gc_alloc", "blood_gc_len", "blood_gc_get", "blood_gc_set", "blood_gc_load_u32", "blood_gc_store_u32"]
+}
+
+// The host holds opaque references. A slice can point into the middle of a
+// larger array, so host access checks the logical length before adding offset.
+priv fn packet_helpers(mut types: binfmt.ByteSink, mut funcs: binfmt.ByteSink, mut exports: binfmt.ByteSink, mut code: binfmt.ByteSink, names: Set<str>, first: u64, heap_count: u64, id: u64) fails { compiler.BodyGap } {
+    let helpers = packet_names()
+    types.push_bytes([0x60, 1, 0x7f, 1, 0x6d, 0x60, 1, 0x6d, 1, 0x7f])
+    for i in 0..helpers.len() {
+        if i == 2 || i == 4 {
+            types.push_bytes([0x60, 2, 0x6d, 0x7f, 1, 0x7f, 0x60, 3, 0x6d, 0x7f, 0x7f, 0])
+        }
+        if names.contains(helpers[i]) { fail compiler.BodyGap { reason: "reserved packet export ${helpers[i]}" } }
+        index(mut funcs, heap_count + first + i)
+        blob(mut exports, helpers[i])
+        exports.push_u8(0)
+        index(mut exports, first + i)
+        let out = binfmt.ByteSink.new()
+        if i == 0 {
+            out.push_u8(0)
+            get(mut out, 0)
+            gc(mut out, 7, id)
+            constant(mut out, 0, false)
+            get(mut out, 0)
+            gc(mut out, 0, id + 1)
+        } else if i == 1 {
+            out.push_u8(0)
+            part(mut out, id, 0, 2)
+        } else {
+            // Widen the byte offset for the same checked, unaligned accesses
+            // as native Blood. A short span traps before the first store.
+            let pos = if i == 2 || i == 4 { 2u64 } else { 3u64 }
+            out.push_bytes([1, 1, 0x7e])
+            get(mut out, 1)
+            out.push_u8(0xad)
+            set(mut out, pos)
+            if i == 2 { read_at(mut out, id, 0, pos, true) }
+            else if i == 3 { write_at(mut out, id, 0, pos, 2) }
+            else if i == 4 { load_le(mut out, id, 0, pos, false) }
+            else { store_le(mut out, id, 0, pos, 2, .U32) }
+        }
+        out.push_u8(0x0b)
+        blob(mut code, out.view())
+    }
+}

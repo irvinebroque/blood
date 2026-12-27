@@ -736,7 +736,8 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     // tests (`LoadPurpose.Ordinary`, including on a `.Compiler` root), route
     // the build onto the private `k2-cache/build` cursor instead of repeating
     // `LayoutChanged`.
-    let product_ok = cmd is .Build { kind, emit_ir: false, state_type: .None, .. } &&
+    // WasmGC shares wasm32 query inputs but must never reuse an LLVM image.
+    let product_ok = !(cmd is .Build { target: "wasmgc", .. }) && cmd is .Build { kind, emit_ir: false, state_type: .None, .. } &&
         build_product_kind_ok(kind)
     let build = cmd is .Build { emit_ir: false, .. } && request.mode is .Incremental && !image
     let cache_root = k2_cache_dir(db)

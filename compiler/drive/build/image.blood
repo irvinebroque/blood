@@ -4,6 +4,7 @@ namespace blood.drive;
 
 fn qv2_target_triple(cmd: Command) -> str {
     match cmd {
+        .Build { target: "wasmgc", .. } => blood.drive_core.WASM32_UNKNOWN.triple()
         .Build { target, .. } if target != "" => resolve_cli_target(target)
         .Run { target, .. } if target != "" => resolve_cli_target(target)
         .Profile { req } if req.target != "" => resolve_cli_target(req.target)

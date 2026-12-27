@@ -1323,6 +1323,21 @@ fn qv2_artifacts(
         let .Build { out, dev, emit_ir, emit_header, rt_prefix, .. } = env.cmd else { fail HostRefusal { text: "expected a build request" } }
         product.warnings = []
         if native_simulation_warning(link, env.request) is .Some(warning) { product.warnings.push(warning) }
+        if env.cmd is .Build { target: "wasmgc", .. } {
+            blood.drive_core.advance_span(mut prof, mut phase, .Close)
+            let prog = try { cs.closed_with_link(root.product, link)? } catch {
+                why => fail HostRefusal { text: "${root.name}: ${qv2_query_fault_text(why)}" }
+            }
+            release_session_for_emit(mut cs, mut link, env.emit_retention)
+            blood.drive_core.advance_span(mut prof, mut phase, .Emit)
+            let bytes = try { blood.wasmgc.compile(prog, root.native)? } catch {
+                compiler.BodyGap { reason } => fail HostRefusal { text: "wasmgc: $reason" }
+            }
+            try { blood.drive_core.disk_replace(mut disk, out, bytes)? } catch {
+                blood.drive_core.IoFailed { code, .. } => fail HostRefusal { text: "wasmgc: cannot write $out (errno $code)" }
+            }
+            return .Built { text: "ok: built ${root.name} -> $out\n" }
+        }
         // Bankless IR export writes every shard and its bootstrap files without compiling objects.
         if emit_ir {
             prefetched = Map.new()

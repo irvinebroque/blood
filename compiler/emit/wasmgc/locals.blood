@@ -1,0 +1,90 @@
+namespace blood.wasmgc
+
+priv struct Locals {
+    priv index: Vec<u64> = []
+    priv slots: u64 = 0
+    priv types: Vec<u32> = []
+    priv pc: u64 = 0
+}
+
+priv fn reg(p: Plan, id: u32) -> u64 { p.locals.index[id.to_u64()] }
+priv fn slot_id(p: Plan, id: u32) -> u64 { p.locals.index[p.locals.slots + id.to_u64()] }
+priv fn scratch(p: Plan) -> u64 { p.locals.pc + 1 }
+
+// BIR registers and slots share a Wasm value space. Keep intervals closed:
+// lowering one instruction can use the destination as a temporary before
+// reading the last operand. Inout parameters are also read at every return.
+priv fn local_lives(f: compiler.BirFunction, updates: Vec<u32>) -> Vec<compiler.SpillLife> fails { compiler.BodyGap } {
+    let n = f.reg_types.len()
+    let lives = compiler.spill_intervals(f)
+    let cfg = Vec.filled(f.blocks.len(), compiler.SpillBlock {})
+    for param in f.params { lives[n + param.slot.to_u64()].first = .Some(0) }
+    let ids = compiler.LocalOperands { defs: [], reads: [], slots: [], writes: [], places: [], capture: .IdsOnly }
+    let at = 0u64
+    for b in 0..f.blocks.len() {
+        let block = f.blocks[b]
+        cfg[b].first = at
+        for inst in block.insts {
+            if inst.op is .DropSlot { continue }
+            at += 1
+            ids.defs.clear()
+            ids.reads.clear()
+            ids.slots.clear()
+            compiler.BirIds.push_locals(inst.op, mut ids)
+            for r in ids.reads { lives[r.to_u64()].touch(b, at, false) }
+            for r in ids.defs { lives[r.to_u64()].touch(b, at, true) }
+            // A projected store reconstructs its parent from the old value.
+            let full = inst.op is .StorePlace { place, .. } && place.projections.is_empty()
+            for s in ids.slots { lives[n + s.to_u64()].touch(b, at, full) }
+        }
+        at += 1
+        cfg[b].last = at
+        ids.reads.clear()
+        compiler.BirIds.push_reads(block.term, mut ids.reads)
+        for r in ids.reads { lives[r.to_u64()].touch(b, at, false) }
+        if block.term is .Return {
+            for s in updates { lives[n + s.to_u64()].touch(b, at, false) }
+        }
+        for target in compiler.successors(block.term) {
+            if target.to_u64() >= cfg.len() { fail compiler.BodyGap { reason: "invalid block target" } }
+            cfg[target.to_u64()].preds.push(b)
+        }
+        at += 1
+    }
+    let seen = Vec.filled(cfg.len(), 0u64)
+    let defs: Vec<u64> = []
+    for i in 0..lives.len() { lives[i].extend_with(cfg, mut seen, mut defs, i + 1) }
+    lives
+}
+
+priv fn allocate_locals(m: compiler.BirModule, f: compiler.BirFunction, cells: Map<u32, u32>, updates: Vec<u32>) -> Locals fails { compiler.BodyGap } {
+    let lives = local_lives(f, updates)?
+    let n = f.reg_types.len()
+    let order: Vec<(u64, u64)> = []
+    for i in 0..lives.len() {
+        if lives[i].first is .Some(start) { order.push((start, i)) }
+    }
+    order.sort_by(|a: (u64, u64), b: (u64, u64)| -> Ordering { a.0.cmp(b.0).then(a.1.cmp(b.1)) })
+    let locals = Locals { index: Vec.filled(lives.len(), 0u64), slots: n }
+    let ends: Vec<u64> = []
+    let kinds: Vec<u64> = []
+    for (start, i) in order {
+        let ty = if i < n { cells.get(i.to_u32()) ?? f.reg_types[i] } else { f.slots[i - n].ty }
+        let base = base_type(m, ty)
+        let kind = match m.types[base] {
+            .Struct | .Enum | .Tuple => 256 + base
+            _ => value_type(m, ty)?.to_u64()
+        }
+        let id = for j in 0..ends.len() {
+            if ends[j] < start && kinds[j] == kind { break j }
+        } else { ends.len() }
+        if id == ends.len() {
+            locals.types.push(ty)
+            kinds.push(kind)
+            ends.push(lives[i].last)
+        } else { ends[id] = lives[i].last }
+        locals.index[i] = f.params.len() + id
+    }
+    locals.pc = f.params.len() + ends.len()
+    locals
+}

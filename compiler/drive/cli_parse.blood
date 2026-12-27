@@ -683,6 +683,14 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
                         }
                         Option.None => Option.None
                     }
+                    if target == "wasmgc" && (
+                        !has_cdylib || emit_ir || emit_header is .Some || rt_prefix != "" || dev_mode ||
+                        symbols || strip_blame || no_fallback || sanitizer.is_enabled() || lto is .Some ||
+                        pgo is .Some || opt is .Some || split.values.contains("--state-type") ||
+                        import_memory || wasm_stack_size is Option.Some || out.trim() == ""
+                    ) {
+                        fail CliError.BadOperand { verb: verb.clone(), arg: target, want: "experimental wasmgc requires --emit cdylib -o OUT without native build options", refusal: true }
+                    }
                     let trimmed_target = target.trim()
                     let is_wasm_target = if trimmed_target != "" {
                         let supported_wasm = try { blood.drive_core.Target.parse(trimmed_target)?.is_wasm() } catch { blood.drive_core.TargetInvalid.Unrecognized { .. } => false }

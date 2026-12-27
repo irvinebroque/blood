@@ -1,0 +1,276 @@
+namespace blood.wasmgc
+
+// Flatten the variant payloads behind a discriminant. Each unused field gets
+// its Wasm default. Immutable objects make by-value copies cheap, including
+// recursive variants. The BIR definition, never the native layout, owns order.
+priv struct Shape {
+    priv fields: Vec<u32> = []
+    priv targets: Vec<u32> = []
+    priv cell: bool = false
+    priv starts: Vec<u64> = []
+}
+
+@derive(Eq, Hash, Copy)
+priv enum ShapeKey { Named(u32), Tuple(u32), Callable(u32) }
+
+priv struct Plan {
+    priv locals: Locals = Locals {}
+    priv shapes: Map<ShapeKey, Shape> = Map.new()
+    priv imports: Map<str, compiler.CSignature> = Map.new()
+    priv copies: Map<u32, u64> = Map.new()
+    priv functions: Map<u32, u64> = Map.new()
+    priv sequences: bool = false
+    priv references: bool = false
+    priv projected: bool = false
+    priv narrow_words: bool = false
+    priv packets: bool = false
+}
+
+// Accept heap budgets only when the whole direct call graph stays scalar.
+// Every allocation in this backend produces a reference, and imports can
+// allocate outside that graph.
+priv fn check_allocation_free(m: compiler.BirModule, root: u32) fails { compiler.BodyGap } {
+    let roots = Set.new<u32>()
+    let _ = roots.insert(root)
+    for i in reachable(m, roots)? {
+        let f = m.functions[i].function
+        for slot in f.slots {
+            if value_type(m, slot.ty)? == 0x6d { fail compiler.BodyGap { reason: "unproved allocation budget" } }
+        }
+        for ty in f.reg_types {
+            if value_type(m, ty)? == 0x6d { fail compiler.BodyGap { reason: "unproved allocation budget" } }
+        }
+        for block in f.blocks {
+            for inst in block.insts {
+                if inst.op is .CCall { fail compiler.BodyGap { reason: "import in budgeted function" } }
+            }
+        }
+    }
+}
+
+priv fn discover(m: compiler.BirModule, rows: Vec<u64>) -> Plan fails { compiler.BodyGap } {
+    let p = Plan {}
+    let copies: Vec<u32> = []
+    let pending: Vec<u32> = []
+    for i in rows {
+        let f = m.functions[i].function
+        if f.uses_arena || f.signal_safe { fail compiler.BodyGap { reason: "arenas and signal handlers are unsupported" } }
+        if f.budget is .Some(budget) {
+            if budget.runtime || budget.max_steps.is_some() || budget.max_buffer_copies.is_some() {
+                fail compiler.BodyGap { reason: "unsupported runtime or work budget" }
+            }
+            let def = m.functions[i].def
+            check_allocation_free(m, def) catch {
+                compiler.BodyGap { reason } => {
+                    for n in m.names {
+                        if n.def == def { fail compiler.BodyGap { reason: "${n.name}: $reason" } }
+                    }
+                    fail compiler.BodyGap { reason }
+                }
+            }
+        }
+        pending.push(f.return_type)
+        for slot in f.slots { pending.push(slot.ty) }
+        for ty in f.reg_types { pending.push(ty) }
+        for block in f.blocks {
+            for inst in block.insts {
+                match inst.ownership {
+                    .Some(.Copy { dst, .. }) | .Some(.CopyReg { dst, .. }) => copies.push(f.reg_types[dst.to_u64()])
+                    .Some(.BeginEdit) | .Some(.CommitEdit) => fail compiler.BodyGap { reason: "runtime cell edit" }
+                    _ => ()
+                }
+                match inst.op {
+                    .MakeFn { dst, code, captures } => add_target(m, mut p, f, dst, code, [f.reg_types[r.to_u64()] for r in captures])
+                    .MakeStackFn { dst, code, captures } => {
+                        let fields: Vec<u32> = []
+                        for arg in captures {
+                            match arg {
+                                .ByPlace { convention: .Inout, .. } | .ByValue { convention: .Inout, .. } => fail compiler.BodyGap { reason: "mutable closure capture" }
+                                .ByPlace { place, .. } => fields.push(compiler.place_ty(f, place))
+                                .ByValue { reg: r, .. } => fields.push(f.reg_types[r.to_u64()])
+                            }
+                        }
+                        add_target(m, mut p, f, dst, code, fields)
+                    }
+                    _ => ()
+                }
+                if inst.op is .SwapPlaces || inst.op is .StrPush || (inst.op is .StorePlace { place, .. } && !place.projections.is_empty()) { p.projected = true }
+                if inst.op is .Call { args, .. } {
+                    for arg in args {
+                        if arg is .ByPlace { place, convention: .Inout } && !place.projections.is_empty() { p.projected = true }
+                    }
+                }
+                if inst.op is .CCall { sig, args, .. } {
+                    if sig.may_suspend { fail compiler.BodyGap { reason: "resumable @suspend import ${sig.symbol} is unsupported on wasmgc" } }
+                    if !(sig.kind is .Plain) || sig.errno || sig.variadic_from is .Some || !sig.callbacks.is_empty() { fail compiler.BodyGap { reason: "unsupported import ${sig.symbol}" } }
+                    if packet_import(sig) {
+                        for arg in args {
+                            let ty = match arg {
+                                .ByPlace { place, .. } => compiler.place_ty(f, place)
+                                .ByValue { reg: r, .. } => f.reg_types[r.to_u64()]
+                            }
+                            if !byte_slice(m, ty) { fail compiler.BodyGap { reason: "expected a byte slice in ${sig.symbol}" } }
+                        }
+                        p.packets = true
+                    }
+                    if p.imports.get_view(sig.symbol) is .Some(prev) {
+                        if signature(prev)?.view().eq(signature(sig)?.view()) { continue }
+                        fail compiler.BodyGap { reason: "inconsistent import ${sig.symbol}" }
+                    }
+                    p.imports.insert(sig.symbol.clone(), sig.clone())
+                }
+            }
+        }
+    }
+    for j in 0..rows.len() { p.functions.insert(m.functions[rows[j]].def, p.imports.len() + j) }
+    let seen = Set.new<u32>()
+    while !pending.is_empty() {
+        let ty = pending.pop() ?? break
+        if !seen.insert(ty) { continue }
+        match m.types[ty.to_u64()] {
+            .View { elem } => pending.push(elem)
+            .Str => p.sequences = true
+            .Simd { lane: .U8, .. } | .Simd { lane: .I8, .. } => p.sequences = true
+            .Simd { lane: .U16, .. } | .Simd { lane: .I16, .. } | .Simd { lane: .U32, .. } => { p.narrow_words = true; p.sequences = true }
+            .Tuple { items } => {
+                for item in items { pending.push(item) }
+                p.shapes.insert(.Tuple(ty), Shape { fields: items.clone() })
+            }
+            .Buf { elem } | .Slice { elem } | .Array { elem, .. } => {
+                let id = element_array(m, p, elem)?
+                if id == p.shapes.len() + 4 {
+                    p.references = true
+                    pending.push(elem)
+                }
+                if id == p.shapes.len() + 6 { p.narrow_words = true }
+                p.sequences = true
+            }
+            .Struct { def } | .Enum { def } => {
+                if p.shapes.contains(.Named(def)) { continue }
+                let shape = shape_for(m, def)?
+                for t in shape.fields { pending.push(t) }
+                p.shapes.insert(.Named(def), shape)
+            }
+            .Closure | .Fn | .Unit | .Bool | .Scalar => ()
+            .Simd => fail compiler.BodyGap { reason: "unsupported SIMD type $ty" }
+            .Mut => fail compiler.BodyGap { reason: "unsupported mutable reference $ty" }
+            .RuntimeCell => fail compiler.BodyGap { reason: "unsupported runtime cell $ty" }
+        }
+    }
+    plan_copies(m, mut p, copies)?
+    p
+}
+
+// Sharing an immutable tree is invisible. A copied vector must never see
+// later appends to its source, including through a containing record.
+priv fn owns_buffer(m: compiler.BirModule, ty: u32) -> bool fails { compiler.BodyGap } {
+    let pending: Vec<u32> = [ty]
+    let seen = Set.new<u32>()
+    while !pending.is_empty() {
+        let t = pending.pop() ?? break
+        if !seen.insert(t) { continue }
+        match m.types[t.to_u64()] {
+            .Buf | .Array | .Simd => return true
+            .Tuple { items } => for field_ty in items { pending.push(field_ty) }
+            .Struct { def } | .Enum { def } => {
+                let shape = shape_for(m, def)?
+                for field_ty in shape.fields { pending.push(field_ty) }
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn shape_for(m: compiler.BirModule, def: u32) -> Shape fails { compiler.BodyGap } {
+    for s in m.structs {
+        if s.def == def {
+            // Private GC objects preserve logical fields. BIR layout queries
+            // still use the target ABI and no record crosses FFI by value.
+            if s.linear || (s.interior_mut && s.fields.len() != 1) || s.repr is .Union { fail compiler.BodyGap { reason: "unsupported resource, union or interior mutability" } }
+            return Shape { cell: s.interior_mut, fields: [f.ty for f in s.fields] }
+        }
+    }
+    for e in m.enums {
+        if e.def != def { continue }
+        if e.linear { fail compiler.BodyGap { reason: "unsupported linear enum" } }
+        let shape = Shape {}
+        for variant in e.variants {
+            shape.starts.push(shape.fields.len())
+            for f in variant.fields { shape.fields.push(f.ty) }
+        }
+        return shape
+    }
+    fail compiler.BodyGap { reason: "missing nominal type $def" }
+}
+
+priv fn integer(s: compiler.BirScalar) -> u8 fails { compiler.BodyGap } {
+    if compiler.is_float(s) { fail compiler.BodyGap { reason: "floating point" } }
+    if compiler.bit_width(s) == 64 { 0x7e } else { 0x7f }
+}
+
+priv fn base_type(m: compiler.BirModule, ty: u32) -> u64 {
+    let i = ty.to_u64()
+    while m.types[i] is .View { elem } { i = elem.to_u64() }
+    i
+}
+
+priv fn value_type(m: compiler.BirModule, ty: u32) -> u8 fails { compiler.BodyGap } {
+    match m.types[base_type(m, ty)] {
+        .Scalar { scalar } => integer(scalar)?
+        .Bool | .Unit => 0x7f
+        .Struct | .Enum | .Tuple | .Buf | .Str | .Slice | .Array | .Simd | .Closure | .Fn => 0x6d
+        _ => fail compiler.BodyGap { reason: "unsupported BIR type $ty" }
+    }
+}
+
+priv fn signature(sig: compiler.CSignature) -> binfmt.ByteSink fails { compiler.BodyGap } {
+    let out = binfmt.ByteSink.new()
+    if packet_import(sig) {
+        out.push_bytes([0x60, 2, 0x6d, 0x6d, 1, 0x7f])
+        return out
+    }
+    out.push_u8(0x60)
+    index(mut out, sig.params.len())
+    for param in sig.params {
+        let .Int { scalar } = param else { fail compiler.BodyGap { reason: "non-integer parameter to ${sig.symbol}" } }
+        out.push_u8(boundary(scalar)?)
+    }
+    let .Int { scalar } = sig.ret else { fail compiler.BodyGap { reason: "non-integer result from ${sig.symbol}" } }
+    out.push_u8(1)
+    out.push_u8(boundary(scalar)?)
+    out
+}
+
+priv fn boundary(s: compiler.BirScalar) -> u8 fails { compiler.BodyGap } {
+    if compiler.bit_width(s) < 32 { fail compiler.BodyGap { reason: "narrow integer in host signature" } }
+    integer(s)?
+}
+
+priv fn heap_type(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, ty: u32) fails { compiler.BodyGap } {
+    match m.types[base_type(m, ty)] {
+        .Struct { def } | .Enum { def } => binfmt.push_sleb128(mut out, shape_index(p, def)?.to_i64())
+        .Tuple => binfmt.push_sleb128(mut out, tuple_index(p, base_type(m, ty).to_u32())?.to_i64())
+        .Buf | .Slice | .Str | .Array | .Simd | .Closure | .Fn => out.push_u8(0x6d)
+        _ => fail compiler.BodyGap { reason: "expected a heap type" }
+    }
+}
+
+priv fn write_type(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, ty: u32) fails { compiler.BodyGap } {
+    if m.types[base_type(m, ty)] is .Struct || m.types[base_type(m, ty)] is .Enum || m.types[base_type(m, ty)] is .Tuple {
+        out.push_u8(0x63)
+        heap_type(mut out, m, p, ty)?
+    } else { out.push_u8(value_type(m, ty)?) }
+}
+
+priv fn null_value(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, ty: u32) fails { compiler.BodyGap } {
+    out.push_u8(0xd0)
+    heap_type(mut out, m, p, ty)?
+}
+
+priv fn parameter(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, ty: u32, exported: bool) fails { compiler.BodyGap } {
+    if exported {
+        let .Scalar { scalar } = m.types[ty.to_u64()] else { fail compiler.BodyGap { reason: "exports require integers or a byte slice pair returning i32" } }
+        out.push_u8(boundary(scalar)?)
+    } else { write_type(mut out, m, p, ty)? }
+}

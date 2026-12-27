@@ -284,12 +284,26 @@ priv fn qv2_library_exports_in(
     .None
 }
 
+// A named public Blood function can return an owned buffer directly to
+// WasmGC. Leave package builds and C exports on the normal library path.
+// The emitter checks the linked parameter and result types.
+priv fn qv2_gc_entry(mut owner: blood.store_v2.Session, decls: Vec<V2Decl>, entry: str) -> bool needs { std.sys.Fs } fails { HostRefusal } {
+    let i = qv2_exact(decls, entry) ?? return false
+    let d = decls[i]
+    if d.is_test || blood.emit.cdylib_is_test_file(d.path) || !(d.key is .Item { scope: .Public, .. }) { return false }
+    let id = qv2_id(mut owner, d.name)?
+    let def = qv2_member_def(mut owner, d.name, id) ?? return false
+    let .Fn { func } = def.kind else { return false }
+    func.export_name is .None && func.type_params.is_empty() && func.errors.is_empty() && !func.signal_safe
+}
+
 /// Everything a K2 `build` needs resolved before its query is asked.
 pub fn qv2_build_shape(mut owner: blood.store_v2.Session, decls: Vec<V2Decl>, program: blood.drive_core.PkgProgram, cmd: Command) -> V2BuildShape needs { std.sys.Fs } fails { HostRefusal } {
     let .Build { entry, kind, state_type, emit_ir, .. } = cmd else { return V2BuildShape {} }
     let shape = V2BuildShape { kind }
     if blood.drive_core.link_is_library(kind) {
-        let scope = qv2_library_exports(mut owner, decls, program, entry, emit_ir, qv2_target_triple(cmd))?
+        let exact = emit_ir || (cmd is .Build { target: "wasmgc", .. } && qv2_gc_entry(mut owner, decls, entry)?)
+        let scope = qv2_library_exports(mut owner, decls, program, entry, exact, qv2_target_triple(cmd))?
         shape.canonical_name = move scope.canonical_name
         shape.exports = move scope.exports
         shape.anchor_path = move scope.anchor_path

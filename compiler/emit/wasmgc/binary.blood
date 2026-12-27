@@ -1,0 +1,49 @@
+namespace blood.wasmgc
+
+priv fn index(mut out: binfmt.ByteSink, n: u64) { binfmt.push_uleb128(mut out, n) }
+
+priv fn blob(mut out: binfmt.ByteSink, bytes: [u8]) {
+    index(mut out, bytes.len())
+    out.push_bytes(bytes)
+}
+
+priv fn section(mut out: binfmt.ByteSink, id: u8, body: binfmt.ByteSink) {
+    out.push_u8(id)
+    blob(mut out, body.view())
+}
+
+priv fn constant(mut out: binfmt.ByteSink, bits: u64, wide: bool) {
+    if wide {
+        out.push_u8(0x42)
+        binfmt.push_sleb128(mut out, bits.to_i64())
+    } else {
+        out.push_u8(0x41)
+        binfmt.push_sleb128(mut out, bits.to_i32().to_i64())
+    }
+}
+
+priv fn get(mut out: binfmt.ByteSink, local: u64) {
+    out.push_u8(0x20)
+    index(mut out, local)
+}
+
+priv fn set(mut out: binfmt.ByteSink, local: u64) {
+    out.push_u8(0x21)
+    index(mut out, local)
+}
+
+priv fn gc(mut out: binfmt.ByteSink, op: u8, ty: u64) {
+    out.push_u8(0xfb)
+    out.push_u8(op)
+    index(mut out, ty)
+}
+
+priv fn field(mut out: binfmt.ByteSink, ty: u64, offset: u64) {
+    gc(mut out, 2, ty)
+    index(mut out, offset)
+}
+
+priv fn guard(mut out: binfmt.ByteSink) {
+    // Trap when the condition on the stack is true.
+    out.push_bytes([0x04, 0x40, 0x00, 0x0b])
+}
