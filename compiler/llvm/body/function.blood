@@ -214,7 +214,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     let homes = home_function(m, mut e.memo, c, ops)
     if has_cont_req {
         for ri in 0u64..homes.regs.len() {
-            if !(homes.regs[ri] is RegHome.Dead) { homes.regs[ri] = RegHome.ScratchAlloca }
+            if !(homes.regs[ri] is RegHome.Dead || homes.regs[ri] is RegHome.BorrowPlace) { homes.regs[ri] = RegHome.ScratchAlloca }
         }
         for si in 0u64..homes.slots.len() {
             if homes.slots[si] is SlotHome.SretOut || homes.slots[si] is SlotHome.Join { homes.slots[si] = SlotHome.Own }
@@ -222,7 +222,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
         homes.lifetimes = []
         homes.buf_pushes = []
     }
-    let slots = fn_allocas(mut e.out, run.state, m, mut e.memo, f, c.abi, ops, homes)?
+    let slots = fn_allocas(mut e.out, run.state, m, mut e.memo, f, c.abi, ops, homes, has_cont_req)?
     run.state.frame = value_frame(f, slots, ops, c.strings)
     bind_static_scalars(mut run.state, c, m, e.memo, ops)
     let pre_cycles = std.mem.replace<Option<BlockCycles>>(mut run.precomputed_cycles, .None)
@@ -246,10 +246,13 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     for i in 0..f.slots.len() {
         let s = f.slots[i]
         let at = s.id.to_u64()
-        let zero_slot = at < homes.slots.len() && at < c.ownership.slots.len() && homes.slots[at] is SlotHome.Own && !(s.ownership is BirSlotOwn.Lexical) && (s.kind is BirSlotKind.Local || s.kind is BirSlotKind.Temp) && c.ownership.slots[at].needs_zero
+        let zero_slot = at < homes.slots.len() && at < c.ownership.slots.len() && (
+            (homes.slots[at] is SlotHome.Own && !(s.ownership is BirSlotOwn.Lexical) && (s.kind is BirSlotKind.Local || s.kind is BirSlotKind.Temp) && c.ownership.slots[at].needs_zero)
+            || (has_cont_req && !(s.kind is BirSlotKind.ParamBorrow || s.kind is BirSlotKind.ParamInout) && at < run.state.frame.slots.len() && run.state.frame.slots[at] is SlotStorage.Ptr)
+        )
         let warm_slot = cache_glue && at < c.ownership.slots.len() && (!c.ownership.slots[at].borrowed || s.kind is BirSlotKind.ParamInout)
-        if (zero_slot || warm_slot) && owns_buf(m, s.ty, mut e.memo.abi) {
-            if warm_slot { cache_unit_glue_tag(m, mut e.memo, s.ty) }
+        if (zero_slot || warm_slot) && (owns_buf(m, s.ty, mut e.memo.abi) || (has_cont_req && type_has_rec_cell_in(m, e.memo.abi, s.ty))) {
+            if warm_slot && owns_buf(m, s.ty, mut e.memo.abi) { cache_unit_glue_tag(m, mut e.memo, s.ty) }
             if zero_slot { zero_value(mut e.out, run.state, c, m, mut e.memo, s.ty, "%slot_${s.id}", ValueStorage.Slot) }
         }
     }
@@ -304,7 +307,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     }
     let tre = plan_checked_add_tre(m, mut e.memo.abi, c, ops, run.state.frame, tre_gates)
     if tre.active { emit_tre_entry(mut e.out, mut run.state, tre, e.memo.abi.ptr) }
-    fn_bind_params(mut e.out, run.state, m, mut e.memo.abi, f, c.abi, slots)
+    fn_bind_params(mut e.out, run.state, m, mut e.memo.abi, f, c.abi, slots, cont_on)
     let scopes: Vec<u64> = if e.md.mode is .Lines && run.source is .Some(src) {
         dwarf_variables(mut e, m, c, run.state.frame.slots, homes.slots, src, sp)
     } else { [] }
@@ -652,6 +655,7 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
                 }
                 let cont_hit_sid: u16 = 0u16
                 let cont_hit_park: bool = false
+                let cont_hit_host_dst: Option<u32> = Option.None
                 if cont_on && j == cont_skip_j {
                     ()
                 } else {
@@ -660,6 +664,9 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
                             let ac = cont_make_active_call(m, run.ctx, cplan, run.ops[next], csi)
                             cont_hit_sid = ac.state_id
                             cont_hit_park = run.ops[next] is BirOp.Park { op: ParkOp.Wait, .. }
+                            if run.ops[next] is BirOp.CCall { dst, sig, .. } && sig.may_suspend {
+                                cont_hit_host_dst = Option.Some(dst)
+                            }
                             if cplan.site_dst_slots[csi] is Option.Some { cont_skip_j = j + 1u64 }
                             run.state.cont_call = Option.Some(move ac)
                         }
@@ -671,6 +678,11 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
                     if cont_hit_park {
                         if std.mem.replace(mut run.state.cont_call, Option<ContActiveCall>.None) is Option.Some(ac) {
                             cont_emit_post_call_split(mut e.out, mut run.state, run.ctx, m, mut e.memo, ac, Option.None)?
+                        }
+                    } else if cont_hit_host_dst is Option.Some(hdst) {
+                        if std.mem.replace(mut run.state.cont_call, Option<ContActiveCall>.None) is Option.Some(ac) {
+                            let hret: RetAbi = return_abi(m, mut e.memo.abi, body_reg_ty(run.ctx, hdst))
+                            cont_emit_post_call_split(mut e.out, mut run.state, run.ctx, m, mut e.memo, ac, Option.Some(hret))?
                         }
                     }
                     if cont_on { cont_canonicalize_def_units(m, run.ctx, mut run.state, run.ops[next]) }

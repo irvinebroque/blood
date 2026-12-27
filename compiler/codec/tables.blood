@@ -502,9 +502,10 @@ pub fn read_sigs(bs: [u8], mut r: Reader, mut d: blood.Def, kind: SigKind) -> Ve
         if (i != 0 && sym != (ops[0].symbol is Option.Some)) || (sym && with_param_attrs) { fail Malformed { at: r.at } }
         let symbol: Option<str> = if sym { Option.Some { value: item_text(bs, mut r)? } } else { Option.None }
         // A symbol's tail byte: `1` a variadic boundary follows, `2` a target mask follows,
-        // `4` the eight-byte `@ptr` parameter mask follows.
+        // `4` the eight-byte `@ptr` parameter mask follows, `8` the op is `@suspend`.
         let tail = if sym { read_le(bs, mut r, 1)? } else { 0 }
-        if tail > 7 { fail Malformed { at: r.at - 1 } }
+        if tail > 15 { fail Malformed { at: r.at - 1 } }
+        let may_suspend: bool = (tail & 8) != 0
         let variadic_from: Option<u8> = if (tail & 1) != 0 {
             let k = read_le(bs, mut r, 1)?
             if k >= params.len() { fail Malformed { at: r.at } }
@@ -533,7 +534,7 @@ pub fn read_sigs(bs: [u8], mut r: Reader, mut d: blood.Def, kind: SigKind) -> Ve
         any_from = any_from || from_clause.rows.len() != 0
         any_attrs = any_attrs || attrs.len() != 0
         any_gens = any_gens || generics.len() != 0
-        ops.push(blood.DefOpSig { name, params, ret, errors, private, symbol, variadic_from, ptr_params, target_mask, from_clause, attrs, generics })
+        ops.push(blood.DefOpSig { name, params, ret, errors, private, symbol, variadic_from, ptr_params, target_mask, may_suspend, from_clause, attrs, generics })
     }
     if (marked && !any_from) || (with_attrs && !any_attrs) || (with_generics && !any_gens) || (with_priv && !any_priv) || (with_param_attrs && !any_param_attrs) { fail Malformed { at: r.at } }
     ops
@@ -561,7 +562,7 @@ pub fn put_sigs(d: blood.Def, ops: Vec<blood.DefOpSig>, mut out: Vec<u8>, kind: 
     let names = Set.with_capacity<str>(ops.len())
     for op in ops {
         let sym = op.symbol is Option.Some
-        if (sym && with_param_attrs) || sym != (ops[0].symbol is Option.Some) || (!external && sym) || (!sym && (op.variadic_from is Option.Some || op.target_mask != 255 || op.ptr_params != 0)) || (op.params.len() < 64 && (op.ptr_params >> op.params.len()) != 0) || op.target_mask == 0 || (op.target_mask != 255 && op.target_mask > blood.TARGET_OS_MASK) { fail Malformed { at: out.len() } }
+        if (sym && with_param_attrs) || sym != (ops[0].symbol is Option.Some) || (!external && sym) || (!sym && (op.variadic_from is Option.Some || op.target_mask != 255 || op.ptr_params != 0 || op.may_suspend)) || (op.params.len() < 64 && (op.ptr_params >> op.params.len()) != 0) || op.target_mask == 0 || (op.target_mask != 255 && op.target_mask > blood.TARGET_OS_MASK) { fail Malformed { at: out.len() } }
         nominal_unique(mut names, op.name, out.len())?
         nominal_put_ident(mut out, op.name)?
         let type_param_count = def_type_params(d) + (if with_generics { op.generics.len() } else { 0 })
@@ -576,7 +577,7 @@ pub fn put_sigs(d: blood.Def, ops: Vec<blood.DefOpSig>, mut out: Vec<u8>, kind: 
                     out.push(1); put_item_text(value, mut out)?
                     let masked = op.target_mask != 255
                     let ptrs = op.ptr_params != 0
-                    out.push((if op.variadic_from is Option.Some { 1u8 } else { 0u8 }) | (if masked { 2u8 } else { 0u8 }) | (if ptrs { 4u8 } else { 0u8 }))
+                    out.push((if op.variadic_from is Option.Some { 1u8 } else { 0u8 }) | (if masked { 2u8 } else { 0u8 }) | (if ptrs { 4u8 } else { 0u8 }) | (if op.may_suspend { 8u8 } else { 0u8 }))
                     if op.variadic_from is .Some(k) { if k.to_u64() >= op.params.len() { fail Malformed { at: out.len() } }; out.push(k) }
                     if masked { out.push(op.target_mask) }
                     if ptrs { put_le(mut out, op.ptr_params, 8) }

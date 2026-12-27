@@ -653,6 +653,8 @@ pub fn link_plan_for(plan: blood.drive_core.LinkPlan, cc: CcIdentity, objs_dir: 
         state_abi: plan.state_abi,
         thinlto_cache_dir,
         wasm_lto_features,
+        wasm_memory: plan.wasm_memory,
+        wasm_stack_size: plan.wasm_stack_size,
         lto_cpu,
         lto_features,
         knobs,

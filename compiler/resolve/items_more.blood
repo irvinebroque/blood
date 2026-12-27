@@ -340,6 +340,25 @@ pub fn item_target_mask(c: Ctx, attrs: Vec<blood.SurfaceAttr>) -> (u8, Vec<blood
     (mask, rest)
 }
 
+/// Extracts `@suspend` (no arguments, at most once) from a service operation's attributes.
+pub fn item_suspend_attr(attrs: Vec<blood.SurfaceAttr>) -> (bool, Vec<blood.SurfaceAttr>) fails { blood.Rejected } {
+    let rest: Vec<blood.SurfaceAttr> = []
+    let susp: bool = false
+    let prev_span: Option<blood.TextSpan> = Option.None
+    for a in attrs {
+        if a.path != "suspend" { rest.push(a.clone()); continue }
+        if prev_span is Option.Some(prev) {
+            fail dup_reject_at(a.span, prev, "duplicate @suspend attribute")
+        }
+        if a.args.len() != 0 {
+            fail word_reject(blood.Code.UnsupportedType, a.span, "@suspend takes no arguments")
+        }
+        susp = true
+        prev_span = Option.Some(a.span)
+    }
+    (susp, rest)
+}
+
 /// Service operations keep source order and carry the symbol, C variadic boundary and
 /// suspension into the wire row. A Blood op's written `from` rides its row (b4188): access
 /// judges the caller on the signature's own word (b3830) and the driver holds every layer to
@@ -390,9 +409,11 @@ pub fn item_more_service(mut c: Ctx, it: blood.SurfaceItem, members: Vec<blood.S
                 if m.contracts.len() != 0 { fail service_op_contract(c, m) }
                 if needs_row is .Some(written) { fail service_op_needs(mut c, it, m, written) }
                 let (op_mask, op_attrs) = item_target_mask(c, m.attrs)?
+                let (may_suspend, op_attrs) = item_suspend_attr(op_attrs)?
                 let attrs = item_attrs(mut c, op_attrs)?
                 let target_mask = service_mask & op_mask
                 if target_mask != 255u8 && m.extern_binding is Option.None { fail word_reject(blood.Code.UnsupportedType, m.span, "@target marks a foreign op: an op of an `extern service` bound to a C symbol") }
+                if may_suspend && m.extern_binding is Option.None { fail word_reject(blood.Code.UnsupportedType, m.span, "@suspend marks a foreign op: an op of an `extern service` bound to a host symbol") }
                 if target_mask == 0u8 { fail word_reject(blood.Code.UnsupportedType, m.span, "@target on `${m.name}` has no OS in common with its service's @target") }
                 let symbol: Option<str> = Option.None
                 let variadic_from: Option<u8> = Option.None
@@ -404,7 +425,7 @@ pub fn item_more_service(mut c: Ctx, it: blood.SurfaceItem, members: Vec<blood.S
                 }
                 let ps = item_params(mut c, params)?
                 item_param_marks(c, ps, params, "a service operation")?
-                ops.push(blood.DefOpSig { name: m.name.clone(), params: ps, ret: item_ret(mut c, ret)?, errors: item_fails_row(mut c, fails_row)?, private: m.private_item, symbol, variadic_from, ptr_params, target_mask, attrs, from_clause: item_from_clause(m, params)? })
+                ops.push(blood.DefOpSig { name: m.name.clone(), params: ps, ret: item_ret(mut c, ret)?, errors: item_fails_row(mut c, fails_row)?, private: m.private_item, symbol, variadic_from, ptr_params, target_mask, may_suspend, attrs, from_clause: item_from_clause(m, params)? })
             }
             _ => fail gap(m.span, blood.Feature.Service)
         }

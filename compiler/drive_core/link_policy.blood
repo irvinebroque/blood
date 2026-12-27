@@ -33,11 +33,22 @@ pub struct LinkPlan {
     pub state_abi: Option<compiler.StateAbiHash> = .None
     pub thinlto_cache_dir: Option<str> = .None
     pub wasm_lto_features: str = ""
+    pub wasm_memory: WasmMemoryMode = .Export
+    pub wasm_stack_size: Option<u64> = .None
     pub lto_cpu: str = ""
     pub lto_features: str = ""
     pub knobs: LinkKnobs = LinkKnobs {}
     pub rt_prefix: str = ""
     pub output_mode: LinkOutputMode = .Default
+}
+
+/// WebAssembly linear memory linkage policy for `wasm-ld`.
+@derive(Eq, bind.Pack, Copy)
+pub enum WasmMemoryMode {
+    /// Define and export linear memory (`--export-memory` on `CDylib`).
+    Export
+    /// Import host-supplied linear memory (`--import-memory`, plus `--export-if-defined=__blood_wasm_reset`).
+    Import
 }
 
 /// POSIX mode policy applied to the staged primary link output before publication.
@@ -2112,7 +2123,15 @@ pub fn link_argv_with_ver(plan: LinkPlan, inputs: LinkInputs, rsp: str, tmp: str
 /// `resolve_moved_with` is about 71 KiB), so a browser traps on an `i64.store` to a valid
 /// caller return slot. `--stack-first` puts the stack at address 0, so an overflow is a trap on
 /// an out-of-bounds address instead of a silent overwrite of data.
+pub const WASM_DEFAULT_STACK_SIZE: u64 = 1048576u64
+pub const WASM_MIN_STACK_SIZE: u64 = 65536u64
+pub const WASM_MAX_STACK_SIZE: u64 = 67108864u64
 pub const WASM_STACK_SIZE_ARG: str = "stack-size=1048576"
+
+/// Whether `bytes` is a valid `--wasm-stack-size` override: in `[64 KiB, 64 MiB]` and 16-byte aligned.
+pub fn wasm_stack_size_valid(bytes: u64) -> bool {
+    bytes >= WASM_MIN_STACK_SIZE && bytes <= WASM_MAX_STACK_SIZE && (bytes % 16u64) == 0u64
+}
 
 /// Baseline + SIMD128 target features forwarded to `wasm-ld`'s LTO backend when `plan.wasm_lto_features` is empty.
 priv const WASM_DEFAULT_LTO_FEATURES: str = "+simd128,+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint"
@@ -2120,23 +2139,44 @@ priv const WASM_DEFAULT_LTO_FEATURES: str = "+simd128,+bulk-memory,+mutable-glob
 /// `wasm-ld`'s own arguments for one module: `--no-entry` for a freestanding module (no crt
 /// names an entry) and for every library, but not for a WASI executable, whose crt's `_start`
 /// is the entry; `--gc-sections` drops what nothing reaches; `--stack-first` with
-/// `WASM_STACK_SIZE_ARG`'s 1 MiB stack traps overflow at page 0; `--export-if-defined=__wasm_call_ctors`
-/// exposes static constructors when present; `@export` symbols anchor themselves via
-/// `"wasm-export-name"` + `@llvm.used` (no `--export-dynamic`); freestanding executables
-/// export `main` if defined; and `CDylib` modules pass `--export-memory` explicitly so hosts can
-/// read `instance.exports.memory` on both freestanding and WASI targets without relying on a
-/// linker default. `--allow-undefined` is never added unconditionally so accidental unresolved
+/// `WASM_STACK_SIZE_ARG`'s 1 MiB stack (or an explicit `stack_size` override) traps overflow at
+/// page 0; `--export-if-defined=__wasm_call_ctors` exposes static constructors when present;
+/// `@export` symbols anchor themselves via `"wasm-export-name"` + `@llvm.used` (no
+/// `--export-dynamic`); freestanding executables export `main` if defined; and `CDylib` modules
+/// pass `--export-memory` by default, or `--import-memory` plus
+/// `--export-if-defined=__blood_wasm_reset` when `memory` is [[WasmMemoryMode.Import]].
+/// `--allow-undefined` is never added unconditionally so accidental unresolved
 /// symbols still fail at link time; packages that import host symbols opt in via `ld_flags`. A
 /// release diet then passes `--lto-O<n>` and `-O<n>` for `opt` via [[opt_level_lld_flag]]
 /// (defaulting to `OptLevel.O3`; `Os`/`Oz` map to `-O2` since `wasm-ld` rejects non-numeric levels)
 /// and drops the name section, unless keeping symbols.
-pub fn link_wasm_args(target: Target, kind: LinkKind, purpose: EmitPurpose, keep_syms: bool, opt: Option<OptLevel>) -> Vec<str> {
-    let out: Vec<str> = ["--gc-sections", "--stack-first", "-z", WASM_STACK_SIZE_ARG]
+pub fn link_wasm_args_with(
+    target: Target,
+    kind: LinkKind,
+    purpose: EmitPurpose,
+    keep_syms: bool,
+    opt: Option<OptLevel>,
+    memory: WasmMemoryMode,
+    stack_size: Option<u64>,
+) -> Vec<str> {
+    let stack_arg: str = match stack_size {
+        Option.Some(sz) => "stack-size=${sz}"
+        Option.None => WASM_STACK_SIZE_ARG.clone()
+    }
+    let out: Vec<str> = ["--gc-sections", "--stack-first", "-z", stack_arg]
     let wasi = target.os() is compiler.TargetOsKind.Wasi
     if !(wasi && kind is LinkKind.Executable) { out.push("--no-entry") }
     out.push("--export-if-defined=__wasm_call_ctors")
     if kind is LinkKind.Executable && !wasi { out.push("--export-if-defined=main") }
-    if kind is LinkKind.CDylib { out.push("--export-memory") }
+    match memory {
+        WasmMemoryMode.Export => {
+            if kind is LinkKind.CDylib { out.push("--export-memory") }
+        }
+        WasmMemoryMode.Import => {
+            out.push("--import-memory")
+            out.push("--export-if-defined=__blood_wasm_reset")
+        }
+    }
     if purpose is EmitPurpose.Release {
         let level = opt ?? OptLevel.O3
         let opt_flag = opt_level_lld_flag(level)
@@ -2145,6 +2185,10 @@ pub fn link_wasm_args(target: Target, kind: LinkKind, purpose: EmitPurpose, keep
         if !keep_syms { out.push("--strip-all") }
     }
     out
+}
+
+pub fn link_wasm_args(target: Target, kind: LinkKind, purpose: EmitPurpose, keep_syms: bool, opt: Option<OptLevel>) -> Vec<str> {
+    link_wasm_args_with(target, kind, purpose, keep_syms, opt, WasmMemoryMode.Export, Option.None)
 }
 
 /// Every argument after `wasm-ld` for one WebAssembly link: the response file of objects, the
@@ -2157,7 +2201,7 @@ pub fn link_wasm_argv(plan: LinkPlan, inputs: LinkInputs, rsp: str, tmp: str) ->
     out.push("@${rsp}")
     out.push("-o")
     out.push(safe_arg_path(tmp))
-    for a in link_wasm_args(plan.target, plan.kind, plan.purpose, plan.keep_syms, plan.knobs.opt) { out.push(a.clone()) }
+    for a in link_wasm_args_with(plan.target, plan.kind, plan.purpose, plan.keep_syms, plan.knobs.opt, plan.wasm_memory, plan.wasm_stack_size) { out.push(a.clone()) }
     if plan.purpose is EmitPurpose.Release {
         let feats = if plan.wasm_lto_features != "" { plan.wasm_lto_features.clone() } else { WASM_DEFAULT_LTO_FEATURES.clone() }
         out.push("--mllvm=-mattr=${feats}")

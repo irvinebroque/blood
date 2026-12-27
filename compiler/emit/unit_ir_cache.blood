@@ -62,6 +62,8 @@ priv struct CachedUnitScan {
     priv inline_class: ScanInlineClass = ScanInlineClass.Plain
     /// Target-OS reachability summary after `compiler.target_live_blocks`.
     priv target_reach: TargetReachScan = TargetReachScan {}
+    /// Whether this unit directly calls a `@suspend` host op or `Park.Wait`.
+    priv local_may_suspend: bool = false
 }
 
 @derive(bind.Pack)
@@ -293,6 +295,6 @@ priv fn emit_scan_keys(
 /// - Every frame begins with a fixed 41-byte header (`kind: u8`, `body_len: u64` LE, and 32-byte
 ///   LE BLAKE3 derive-key digest under `EMIT_SCAN_FILE_DOMAIN` over `[kind] || body`).
 /// Earlier headerless single-frame caches do not match the `"BLST"` header and rebuild cleanly.
-pub const EMIT_SCAN_FILE_DOMAIN: str = "k2.emit.scan-table.v20"
+pub const EMIT_SCAN_FILE_DOMAIN: str = "k2.emit.scan-table.v22"
 /// Largest scan table a build reads back; a longer file is not a table, and the scan decodes cold.
 pub const EMIT_SCAN_FILE_MAX_BYTES: u64 = 1073741824u64

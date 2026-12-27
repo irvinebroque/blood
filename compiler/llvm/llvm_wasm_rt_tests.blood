@@ -1863,3 +1863,166 @@ test "wasm32 i128 division, remainder, and arithmetic shift libcalls match BigIn
         }
     }
 }
+
+test "freestanding wasm32 __blood_wasm_reset and --import-memory support clean memory reuse" {
+    let lib_ir = wasm_rt_input(.Library).emit_wasm_rt_ir()?
+    assert lib_ir.contains("\"wasm-export-name\"=\"__blood_wasm_reset\"")
+    assert lib_ir.contains("ptr @__blood_wasm_reset")
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let wasm_ld = wasm_find_ld()
+        if std.os.linux() { assert wasm_ld != "" }
+        if wasm_ld == "" { return }
+        let dir = std.os.temp_dir("/tmp", "blood-wasm-reset")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        shard_test_write("$dir/rt.ll", lib_ir)?
+        wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", "-O3", "-Werror", "-Wno-override-module", "-c", "$dir/rt.ll", "-o", "$dir/rt.o"])?
+        wasm_run_checked(wasm_ld, ["--no-entry", "--gc-sections", "--stack-first", "-z", "stack-size=131072", "--import-memory", "--export-if-defined=__blood_wasm_reset", "$dir/rt.o", "-o", "$dir/reset.wasm"])?
+        let bytes = provide { std.sys.SystemFs } { std.sys.Fs.read("$dir/reset.wasm")? }
+        let sum = wasm_parse_binary(bytes)?
+        assert sum.import_sections == 1
+        assert !wasm_has_export(sum.clone(), "memory", 2u8)
+        assert wasm_has_export(sum.clone(), "__blood_wasm_reset", 0u8)
+        assert wasm_has_export(sum.clone(), "blood_alloc", 0u8)
+        assert wasm_has_export(sum, "blood_free", 0u8)
+
+        let js_bin = wasm_find_js_runner()
+        if js_bin != "" {
+            let script: str = "const fs = require('node:fs');\n"
+            script.push("const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n")
+            script.push("const mem = new WebAssembly.Memory({ initial: 4, maximum: 64 });\n")
+            script.push("const inst1 = new WebAssembly.Instance(mod, { env: { memory: mem } });\n")
+            script.push("const p1 = inst1.exports.blood_alloc(128, 16);\n")
+            script.push("const p2 = inst1.exports.blood_alloc(256, 16);\n")
+            script.push("if (!p1 || !p2 || p2 <= p1) throw new Error('bad initial allocs');\n")
+            script.push("new Uint8Array(mem.buffer, p1, 128).fill(0xaa);\n")
+            script.push("const tp = inst1.exports.__blood_last_trap_ptr();\n")
+            script.push("new Int32Array(mem.buffer, tp, 4).set([4, 99, 777, 12]);\n")
+            script.push("inst1.exports.__blood_wasm_reset();\n")
+            script.push("const trapAfter = Array.from(new Int32Array(mem.buffer, tp, 4));\n")
+            script.push("if (trapAfter.some(v => v !== 0)) throw new Error('trap not cleared: ' + trapAfter);\n")
+            script.push("const p1Again = inst1.exports.blood_alloc(128, 16);\n")
+            script.push("if (p1Again !== p1) throw new Error('heap not reset: ' + p1 + ' vs ' + p1Again);\n")
+            script.push("inst1.exports.__blood_wasm_reset();\n")
+            script.push("const inst2 = new WebAssembly.Instance(mod, { env: { memory: mem } });\n")
+            script.push("const p1Inst2 = inst2.exports.blood_alloc(128, 16);\n")
+            script.push("if (p1Inst2 !== p1) throw new Error('reused memory mismatch: ' + p1 + ' vs ' + p1Inst2);\n")
+            shard_test_write("$dir/check_reset.cjs", script)?
+            wasm_run_checked(js_bin, ["$dir/check_reset.cjs", "$dir/reset.wasm"])?
+        }
+    }
+}
+
+test "freestanding wasm32 continuation scratch reserve and generation-checked handle table execute end-to-end" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let wasm_ld = wasm_find_ld()
+        if std.os.linux() { assert wasm_ld != "" }
+        if wasm_ld == "" { return }
+        let dir = std.os.temp_dir("/tmp", "blood-wasm-cont-rt")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let rt_ir = wasm_rt_input(.Library).emit_wasm_rt_ir()?
+        let layout = shard_layout(.Wasm32Unknown)
+        let h: str = "target datalayout = \"${layout}\"\ntarget triple = \"wasm32-unknown-unknown\"\n"
+        h.push("declare i64 @blood_rt_cont_scratch_reserve(i64, i64, i64, i64)\n")
+        h.push("declare void @__blood_cont_park(i32)\n")
+        h.push("declare i32 @__blood_cont_park_finish(ptr)\n")
+        h.push("declare i32 @__blood_cont_resume_begin(i32, i64, i32)\n")
+        h.push("declare i32 @__blood_cont_resume_end(i32, i32)\n")
+        h.push("declare i64 @__blood_cont_take_resume_val()\n")
+        h.push("declare i1 @__blood_cont_is_cancelling()\n")
+        h.push("declare i32 @__blood_cont_last_effect()\n")
+        h.push("declare i32 @__blood_cont_live_count()\n")
+        h.push("declare ptr @llvm.threadlocal.address.p0(ptr nonnull) nounwind readnone\n")
+        h.push("@__blood_rt_tls = external thread_local global [512 x i8], align 16\n")
+        h.push("@llvm.used = appending global [6 x ptr] [ptr @h_park_pair, ptr @h_resume_check, ptr @h_re_park, ptr @__blood_cont_park, ptr @__blood_cont_last_effect, ptr @__blood_cont_live_count], section \"llvm.metadata\"\n")
+        h.push("define i32 @h_park_pair(i32 %tag, i64 %val1, i32 %big) \"wasm-export-name\"=\"h_park_pair\" #0 {\nentry:\n")
+        h.push("  call void @__blood_cont_park(i32 %tag)\n")
+        h.push("  %tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n")
+        h.push("  %ep = getelementptr inbounds i8, ptr %tp, i32 336\n")
+        h.push("  %sc = load i64, ptr %ep, align 8\n")
+        h.push("  %sz = select i1 %is_big, i64 5120, i64 16\n")
+        h.push("  %f1 = call i64 @blood_rt_cont_scratch_reserve(i64 %sc, i64 %sz, i64 8, i64 7)\n")
+        h.push("  %f1p32 = trunc i64 %f1 to i32\n  %f1p = inttoptr i32 %f1p32 to ptr\n")
+        h.push("  %v1p = getelementptr inbounds i8, ptr %f1p, i32 8\n  store i64 %val1, ptr %v1p, align 8\n")
+        h.push("  %h = call i32 @__blood_cont_park_finish(ptr null)\n  ret i32 %h\n}\n")
+        h.push("define i64 @h_resume_check(i32 %handle, i64 %reply, i32 %cancel) \"wasm-export-name\"=\"h_resume_check\" #0 {\nentry:\n")
+        h.push("  %rc = call i32 @__blood_cont_resume_begin(i32 %handle, i64 %reply, i32 %cancel)\n")
+        h.push("  %ok = icmp eq i32 %rc, 0\n  br i1 %ok, label %go, label %bad\n")
+        h.push("go:\n")
+        h.push("  %tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n")
+        h.push("  %ep = getelementptr inbounds i8, ptr %tp, i32 336\n")
+        h.push("  %fp64 = load i64, ptr %ep, align 8\n  %fp32 = trunc i64 %fp64 to i32\n  %fp = inttoptr i32 %fp32 to ptr\n")
+        h.push("  %sid = load i16, ptr %fp, align 2\n  %sid_ok = icmp eq i16 %sid, 7\n  br i1 %sid_ok, label %read_v, label %bad\n")
+        h.push("read_v:\n")
+        h.push("  %vp = getelementptr inbounds i8, ptr %fp, i32 8\n  %sv = load i64, ptr %vp, align 8\n")
+        h.push("  %rv = call i64 @__blood_cont_take_resume_val()\n")
+        h.push("  %is_c = call i1 @__blood_cont_is_cancelling()\n")
+        h.push("  %sum = add i64 %sv, %rv\n  %out = select i1 %is_c, i64 -999, i64 %sum\n")
+        h.push("  %end_rc = call i32 @__blood_cont_resume_end(i32 %handle, i32 0)\n  ret i64 %out\n")
+        h.push("bad:\n  ret i64 -1\n}\n")
+        h.push("define i32 @h_re_park(i32 %handle, i64 %new_val) \"wasm-export-name\"=\"h_re_park\" #0 {\nentry:\n")
+        h.push("  %rc = call i32 @__blood_cont_resume_begin(i32 %handle, i64 0, i32 0)\n")
+        h.push("  %ok = icmp eq i32 %rc, 0\n  br i1 %ok, label %go, label %bad\n")
+        h.push("go:\n")
+        h.push("  call void @__blood_cont_park(i32 42)\n")
+        h.push("  %tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n")
+        h.push("  %ep = getelementptr inbounds i8, ptr %tp, i32 336\n")
+        h.push("  %sc = load i64, ptr %ep, align 8\n")
+        h.push("  %f1 = call i64 @blood_rt_cont_scratch_reserve(i64 %sc, i64 16, i64 8, i64 7)\n")
+        h.push("  %f1p32 = trunc i64 %f1 to i32\n  %f1p = inttoptr i32 %f1p32 to ptr\n")
+        h.push("  %v1p = getelementptr inbounds i8, ptr %f1p, i32 8\n  store i64 %new_val, ptr %v1p, align 8\n")
+        h.push("  %nh = call i32 @__blood_cont_resume_end(i32 %handle, i32 1)\n  ret i32 %nh\n")
+        h.push("bad:\n  ret i32 -1\n}\n")
+        h.push("attributes #0 = { nounwind }\n")
+        // Fix `%is_big` binding inside `h_park_pair` before writing.
+        let h_fixed = std.text.replace(h, "  %sz = select i1 %is_big, i64 5120, i64 16\n", "  %is_big = icmp ne i32 %big, 0\n  %sz = select i1 %is_big, i64 5120, i64 16\n")
+        shard_test_write("$dir/rt.ll", rt_ir)?
+        shard_test_write("$dir/h.ll", h_fixed)?
+        for nm in ["rt", "h"] {
+            wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", "-O3", "-Werror", "-Wno-override-module", "-c", "$dir/$nm.ll", "-o", "$dir/$nm.o"])?
+        }
+        wasm_run_checked(wasm_ld, ["--no-entry", "--gc-sections", "--stack-first", "-z", "stack-size=131072", "--export-memory", "$dir/h.o", "$dir/rt.o", "-o", "$dir/cont_rt.wasm"])?
+        let bytes = provide { std.sys.SystemFs } { std.sys.Fs.read("$dir/cont_rt.wasm")? }
+        let sum = wasm_parse_binary(bytes)?
+        assert sum.import_sections == 0
+        assert wasm_has_export(sum.clone(), "__blood_cont_park", 0u8)
+        assert wasm_has_export(sum.clone(), "__blood_cont_last_effect", 0u8)
+        assert wasm_has_export(sum, "__blood_cont_live_count", 0u8)
+
+        let js_bin = wasm_find_js_runner()
+        if js_bin != "" {
+            let s: str = "const fs = require('node:fs');\n"
+            s.push("const inst = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])), {});\n")
+            s.push("const { h_park_pair, h_resume_check, h_re_park, __blood_cont_last_effect, __blood_cont_live_count, __blood_wasm_reset } = inst.exports;\n")
+            s.push("if (__blood_cont_live_count() !== 0) throw new Error('initial live != 0');\n")
+            // Park 20 concurrent continuations (forces table growth past 16 + both inline & >4096B heap spill!)
+            s.push("const hs = [];\n")
+            s.push("for (let i = 0; i < 20; i++) { const h = h_park_pair(100 + i, BigInt(1000 + i), i % 5 === 0 ? 1 : 0); if (h <= 0) throw new Error('bad handle ' + h); hs.push(h); }\n")
+            s.push("if (__blood_cont_live_count() !== 20) throw new Error('live != 20');\n")
+            s.push("if (__blood_cont_last_effect() !== 119) throw new Error('last effect mismatch');\n")
+            // Re-park handle 3 -> must get brand-new generation handle, old handle rejected!
+            s.push("const h3Old = hs[3]; const h3New = h_re_park(h3Old, 7777n);\n")
+            s.push("if (h3New <= 0 || h3New === h3Old) throw new Error('re-park handle bad: ' + h3Old + ' -> ' + h3New);\n")
+            s.push("if (h_resume_check(h3Old, 1n, 0) !== -1n) throw new Error('stale handle accepted!');\n")
+            s.push("hs[3] = h3New;\n")
+            // Resume out of order, cancel one, verify duplicate resume rejected!
+            s.push("for (let i = 19; i >= 0; i--) {\n")
+            s.push("  const cancel = i === 7 ? 1 : 0;\n")
+            s.push("  const got = h_resume_check(hs[i], BigInt(i * 10), cancel);\n")
+            s.push("  const want = cancel ? -999n : (i === 3 ? 7777n + 30n : BigInt(1000 + i + i * 10));\n")
+            s.push("  if (got !== want) throw new Error('mismatch at ' + i + ': got ' + got + ' want ' + want);\n")
+            s.push("  if (h_resume_check(hs[i], 0n, 0) !== -1n) throw new Error('duplicate resume accepted at ' + i);\n")
+            s.push("}\n")
+            s.push("if (__blood_cont_live_count() !== 0) throw new Error('leaked live slots: ' + __blood_cont_live_count());\n")
+            s.push("if (h_resume_check(0, 0n, 0) !== -1n || h_resume_check(-5, 0n, 0) !== -1n || h_resume_check(999999, 0n, 0) !== -1n) throw new Error('invalid handle accepted');\n")
+            s.push("__blood_wasm_reset();\n")
+            s.push("if (__blood_cont_live_count() !== 0) throw new Error('post-reset live != 0');\n")
+            shard_test_write("$dir/check_cont_rt.cjs", s)?
+            wasm_run_checked(js_bin, ["$dir/check_cont_rt.cjs", "$dir/cont_rt.wasm"])?
+        }
+    }
+}

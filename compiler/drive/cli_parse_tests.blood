@@ -1399,6 +1399,8 @@ priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
         if flag == "--emit-header" { return ["build", "app.main", "-o", "out", "--cdylib", "--emit-header", "a.h"] }
         if flag == "--rt-prefix" { return ["build", "app.main", "-o", "out", "--cdylib", "--rt-prefix", "app"] }
         if flag == "--state-type" { return ["build", "app.main", "-o", "out", "--state-type", "app.S"] }
+        if flag == "--import-memory" { return ["build", "app.main", "-o", "out", "--target", "wasm32-unknown-unknown", "--import-memory"] }
+        if flag == "--wasm-stack-size" { return ["build", "app.main", "-o", "out", "--target", "wasm32-unknown-unknown", "--wasm-stack-size", "131072"] }
         if flag == "--target" { return ["build", "app.main", "-o", "out", "--target", "x86_64-unknown-linux-gnu"] }
         return ["build", "app.main", "-o", "out", flag.clone()]
     }
@@ -2435,6 +2437,8 @@ test "cli_parse: build --std-store rejects all other build-local flags and keeps
         ("--emit-header", ["build", "--std-store", "/tmp/ss", "--emit-header", "a.h"]),
         ("--rt-prefix", ["build", "--std-store", "/tmp/ss", "--rt-prefix", "app"]),
         ("--state-type", ["build", "--std-store", "/tmp/ss", "--state-type", "app.S"]),
+        ("--import-memory", ["build", "--std-store", "/tmp/ss", "--import-memory"]),
+        ("--wasm-stack-size", ["build", "--std-store", "/tmp/ss", "--wasm-stack-size", "131072"]),
         ("--target", ["build", "--std-store", "/tmp/ss", "--target", "x86_64-unknown-linux-gnu"]),
     ]
     for (flag, argv) in cases {

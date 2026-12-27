@@ -71,7 +71,7 @@ priv struct DirectLeafPool {
 /// Append `leaf` to `pool`, judged once against `env`.
 priv fn emit_direct_leaf_pool_push(mut pool: DirectLeafPool, move leaf: WorkerDecodedLeaf, env: blood.link.DirectEmitEnv) {
     let WorkerDecodedLeaf { cand, calls, source } = move leaf
-    pool.fit.push(blood.link.direct_leaf_eligible(cand.function, cand.types) && blood.link.direct_leaf_matches_env(cand, env))
+    pool.fit.push(!env.suspend_ids.contains(cand.id) && blood.link.direct_leaf_eligible(cand.function, cand.types) && blood.link.direct_leaf_matches_env(cand, env))
     pool.cands.push(cand)
     pool.calls.push(calls)
     pool.sources.push(source)
@@ -104,12 +104,14 @@ priv fn emit_direct_worker_ctx_from_table(move table: EmitFrozenTable) -> Direct
     // Walk back-to-front so the last row per non-runtime UnitId wins for both ABI and failure
     // set, never leaving a superseded `Some(fs)` or its failure nominal when a later row is `None`.
     let switch_arm_inline_ids = Set.new<blood.link.UnitId>()
+    let suspend_ids = Set.new<blood.link.UnitId>()
     let callees_v = table.callees
     for _i in 0..callees_v.len() {
         let ce = callees_v.pop() ?? break
         if !rt_callee_ids.contains(ce.id) && !callee_by_id.contains(ce.id) {
             callee_by_id.insert(ce.id, ce.abi)
             if ce.switch_arm_inline { let _ = switch_arm_inline_ids.insert(ce.id) }
+            if ce.may_suspend { let _ = suspend_ids.insert(ce.id) }
             if ce.failure is Option.Some(fs) { blood.link.direct_env_register_failure_nominal(mut nominal_by_id, fs); failure_by_id.insert(ce.id, fs) }
         }
     }
@@ -122,7 +124,7 @@ priv fn emit_direct_worker_ctx_from_table(move table: EmitFrozenTable) -> Direct
     let nominal_label_by_id = Map.with_capacity<blood.link.LayoutId, str>(table.nominal_labels.len())
     for pair in move table.nominal_labels { let (lh, lbl) = move pair; nominal_label_by_id.insert(lh, move lbl) }
     let nominal_hash_by_id = blood.link.direct_env_build_nominal_hashes(nominal_by_id)
-    let env = blood.link.DirectEmitEnv { callee_by_id, failure_by_id, nominal_by_id, const_by_id, rt_by_name: env_rt_by_name, rt_index, rt_type_deps, label_by_id, nominal_label_by_id, nominal_hash_by_id, switch_arm_inline_ids }
+    let env = blood.link.DirectEmitEnv { callee_by_id, failure_by_id, nominal_by_id, const_by_id, rt_by_name: env_rt_by_name, rt_index, rt_type_deps, label_by_id, nominal_label_by_id, nominal_hash_by_id, switch_arm_inline_ids, suspend_ids }
     let opts = blood.link.UnitDirectOptions {
         target: target_str.clone(), located: false, unchecked_bounds,
         recoverable_handles, apple_objc, simd_isa, rt_mode: table.rt_mode, target_attrs,
@@ -366,6 +368,8 @@ priv fn emit_direct_run_bucket_core(
     let arena_cones: Vec<bool> = Vec.with_capacity(nu)
     let frame_cones: Vec<bool> = Vec.with_capacity(nu)
     let elide_heaps: Vec<bool> = Vec.with_capacity(nu)
+    let may_suspends: Vec<bool> = Vec.with_capacity(nu)
+    let suspend_indirects: Vec<bool> = Vec.with_capacity(nu)
     let decs: Vec<blood.link.DecodedClosed> = Vec.with_capacity(nu)
     let unit_sources = Map.new<u64, compiler.UnitSource>()
     for u in move job.units {
@@ -377,6 +381,8 @@ priv fn emit_direct_run_bucket_core(
         arena_cones.push(u.uses_arena_cone)
         frame_cones.push(u.uses_frame_cone)
         elide_heaps.push(u.elide_heap_deadline)
+        may_suspends.push(u.may_suspend)
+        suspend_indirects.push(u.suspend_indirect)
         let got: Option<blood.link.DecodedClosed> = if ui < pre.len() { std.mem.replace<Option<blood.link.DecodedClosed>>(mut pre[ui], Option.None) } else { Option.None }
         match move got {
             Option.Some(d) => decs.push(move d)
@@ -464,6 +470,8 @@ priv fn emit_direct_run_bucket_core(
                 uin.uses_arena_cone = arena_cones[idx]
                 uin.uses_frame_cone = frame_cones[idx]
                 uin.elide_heap_deadline = elide_heaps[idx]
+                uin.may_suspend = may_suspends[idx]
+                uin.suspend_indirect = suspend_indirects[idx]
                 uin.internal_call_sites = private_call_sites.get_cloned(ids[idx]) ?? 0u64
                 if !(locate is compiler.LocateMode.Off) {
                     uin.locate = locate

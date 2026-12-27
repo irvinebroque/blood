@@ -669,6 +669,8 @@ priv fn lp_stage_and_publish_output(
         state_abi: plan.state_abi,
         thinlto_cache_dir: plan.thinlto_cache_dir.clone(),
         wasm_lto_features: plan.wasm_lto_features.clone(),
+        wasm_memory: plan.wasm_memory,
+        wasm_stack_size: plan.wasm_stack_size,
         lto_cpu: plan.lto_cpu.clone(),
         lto_features: plan.lto_features.clone(),
         knobs: plan.knobs.clone(),

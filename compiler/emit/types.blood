@@ -109,6 +109,10 @@ priv struct EmitFlags {
     /// target-live `BirOp.CCall` binding Objective-C (recorded by `emit_scan_flags` and
     /// `emit_scan_merge` so planning reuses it without rescanning or re-decoding units).
     priv unit_binds_objc: bool = false
+    /// Closed-world set of units that reach a `@suspend` host op or `Park.Wait`.
+    priv suspend_cone: Set<blood.link.UnitId> = Set.new()
+    /// Whether any address-taken closure in the bundle sits inside `suspend_cone`.
+    priv suspend_indirect: bool = false
 }
 
 /// Target-pruned reachability facts for one scanned unit on the build's target OS.

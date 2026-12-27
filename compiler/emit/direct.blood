@@ -20,6 +20,8 @@ pub struct DirectFnUnit {
     uses_arena_cone: bool = true
     uses_frame_cone: bool = true
     elide_heap_deadline: bool = false
+    may_suspend: bool = false
+    suspend_indirect: bool = false
     content_digest: blood.Hash = blood.zero_hash()
 }
 

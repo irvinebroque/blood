@@ -474,9 +474,6 @@ priv fn push_unwind_end(mut e: Emit, mut fe: FnEmitter, c: FnCtx, prev: u32) {
     emit_ir0(mut e.out, fe, "  store i64 %uwe_nv_~n, ptr %uwe_p_~n, align 8\n", n)
 }
 
-/// The decimal spelling of [[std.rt.CONT_STATE_INTERRUPTED]] (`-1`) for the IR templates.
-priv const CONT_STATE_INTERRUPTED_IR: str = "${std.rt.CONT_STATE_INTERRUPTED.to_i64()}"
-
 /// If [[std.rt.TLS_CONT_STATE]] equals [[std.rt.CONT_STATE_INTERRUPTED]], resets it to
 /// [[std.rt.CONT_STATE_RUNNING]] and yields `true`; otherwise yields `false` without writing. A
 /// `signal_safe` body skips the TLS read and yields `false`.

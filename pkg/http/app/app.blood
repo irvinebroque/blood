@@ -38,6 +38,167 @@ pub fn Request.from_wire(wire: WireRequest, move rx: std.bytes.Bytes) -> Request
     }
 }
 
+priv fn checked_span_end(rx_len: u64, sp: std.bytes.Span) -> u64 fails { Rejected } {
+    let off: u64 = sp.off.to_u64()
+    let end: u64 = off + sp.len.to_u64()
+    if end > rx_len || end > std.u32.MAX.to_u64() {
+        fail Rejected { status: 400u16, at: off }
+    }
+    end
+}
+
+priv fn validate_decoded_headers(raw: [u8], headers: std.bytes.Span) -> u32 fails { Rejected } {
+    let h_off: u64 = headers.off.to_u64()
+    let h_end: u64 = checked_span_end(raw.len(), headers)?
+    let at: u64 = h_off
+    let count: u32 = 0u32
+    while at < h_end {
+        let eol: u64 = http.line_end_of(raw, at, h_end)
+        if eol >= h_end {
+            fail Rejected { status: 400u16, at }
+        }
+        let colon: u64 = http.token_end(raw, at, eol)
+        if colon == at || colon >= eol || raw[colon] != 58u8 {
+            fail Rejected { status: 400u16, at: colon }
+        }
+        if http.field_value_end(raw, colon + 1u64, eol) != eol {
+            fail Rejected { status: 400u16, at: colon + 1u64 }
+        }
+        count += 1u32
+        at = eol + 2u64
+    }
+    count
+}
+
+/// Builds an undispatched [[Request]] directly from already-decoded `target`, CRLF-terminated
+/// `headers`, and `body` spans inside `rx`, without HTTP/1.1 wire serialization or re-parsing.
+///
+/// Validates span bounds, RFC 9112 request-target syntax (computing `path_len` and `authority`),
+/// header line syntax (`name: value\r\n`), and RFC 9110 §9.3.8 (`TRACE` rejects non-empty bodies).
+/// Fails with [[Rejected]] (`400`) on malformed inputs.
+pub fn Request.from_decoded_buffer(
+    method: Method,
+    target: std.bytes.Span,
+    headers: std.bytes.Span,
+    body: std.bytes.Span,
+    move rx: std.bytes.Bytes,
+) -> Request fails { Rejected } {
+    let raw: [u8] = rx.view_of()
+    let t_off: u64 = target.off.to_u64()
+    let t_end: u64 = checked_span_end(raw.len(), target)?
+    if target.len == 0u32 {
+        fail Rejected { status: 400u16, at: t_off }
+    }
+    let query: u64 = 0u64
+    let sp: u64 = target_end(raw, t_off, t_end, mut query)
+    if sp != t_end {
+        fail Rejected { status: 400u16, at: sp }
+    }
+    let authority: std.bytes.Span = target_authority(raw, method, t_off, query, t_end)?
+    let header_count: u32 = validate_decoded_headers(raw, headers)?
+    let _b_end: u64 = checked_span_end(raw.len(), body)?
+    if method is .Trace && body.len > 0u32 {
+        fail Rejected { status: 400u16, at: body.off.to_u64() }
+    }
+    let head: RequestHead = RequestHead {
+        method,
+        target,
+        path_len: (query - t_off).to_u32(),
+        minor: 1u8,
+        headers,
+        header_count,
+        content_length: body.len.to_u64(),
+        chunked: false,
+        keep_alive: true,
+        expect_continue: false,
+        header_mask: HDR_ALL,
+        authority,
+        upgrade: false,
+    }
+    Request {
+        head,
+        body_span: body,
+        rx,
+    }
+}
+
+/// Builds an undispatched [[Request]] from structured `method`, `target`, `(name, value)` header
+/// pairs, and `body` bytes, reusing `rx`'s backing allocation.
+///
+/// Avoids HTTP/1.1 request-line serialization and wire parsing while preserving full parity with
+/// [[Request.from_wire]] across [[Request.path]], [[Request.query]], [[Request.header]],
+/// [[Request.bearer]], [[Request.param]], [[Request.body_bytes]], [[Request.json]], and
+/// [[dispatch]]. Fails with [[Rejected]] (`400`) on invalid target or header syntax, or `413` if
+/// the combined buffer exceeds `u32.MAX`.
+pub fn Request.from_parts_into(
+    method: Method,
+    target: [u8],
+    headers: [(str, str)],
+    body: [u8],
+    move rx: std.bytes.Bytes,
+) -> Request fails { Rejected } {
+    let hdr_bytes: u64 = 0u64
+    for i in 0u64..headers.len() {
+        let (name, value): (str, str) = headers[i]
+        if !valid_header_pair(name, value) {
+            fail Rejected { status: 400u16, at: i }
+        }
+        hdr_bytes += name.len() + value.len() + 4u64
+    }
+    let total: u64 = target.len() + hdr_bytes + body.len()
+    if total > std.u32.MAX.to_u64() {
+        fail Rejected { status: 413u16, at: 0u64 }
+    }
+    rx.clear()
+    rx.reserve(total)
+    rx.push_bytes(target)
+    let hdr_off: u64 = rx.len()
+    for i in 0u64..headers.len() {
+        let (name, value): (str, str) = headers[i]
+        rx.push_str(name)
+        rx.push_str(": ")
+        rx.push_str(value)
+        rx.push_str("\r\n")
+    }
+    let body_off: u64 = rx.len()
+    if body.len() > 0u64 {
+        rx.push_bytes(body)
+    }
+    let target_span: std.bytes.Span = std.bytes.Span { off: 0u32, len: target.len().to_u32() }
+    let headers_span: std.bytes.Span = std.bytes.Span { off: hdr_off.to_u32(), len: (body_off - hdr_off).to_u32() }
+    let body_span: std.bytes.Span = std.bytes.Span { off: body_off.to_u32(), len: body.len().to_u32() }
+    Request.from_decoded_buffer(method, target_span, headers_span, body_span, move rx)?
+}
+
+/// Builds an undispatched [[Request]] from structured `method`, `target`, `(name, value)` header
+/// pairs, and `body` bytes with a single backing buffer allocation.
+pub fn Request.from_parts(
+    method: Method,
+    target: [u8],
+    headers: [(str, str)],
+    body: [u8],
+) -> Request fails { Rejected } {
+    Request.from_parts_into(method, target, headers, body, std.bytes.Bytes.new())?
+}
+
+/// Replaces `req`'s body bytes by appending `body` into `req.rx` and updating `req.body_span`
+/// and `req.head.content_length`, without re-parsing HTTP/1.1 framing.
+pub fn Request.set_body(mut req: Request, body: [u8]) fails { Rejected } {
+    if req.head.method is .Trace && body.len() > 0u64 {
+        fail Rejected { status: 400u16, at: req.rx.len() }
+    }
+    let off: u64 = req.rx.len()
+    let end: u64 = off + body.len()
+    if end > std.u32.MAX.to_u64() {
+        fail Rejected { status: 413u16, at: off }
+    }
+    if body.len() > 0u64 {
+        req.rx.push_bytes(body)
+    }
+    req.body_span = std.bytes.Span { off: off.to_u32(), len: body.len().to_u32() }
+    req.head.content_length = body.len()
+}
+
 /// Returns the `Copy` [[RequestHead]] of `req`.
 @inline
 pub fn Request.head(req: Request) -> RequestHead {
@@ -434,6 +595,19 @@ priv fn populate_request_match(router: Router, mut req: Request) {
         } else {
             req.params[i] = EMPTY_APP_SPAN
         }
+    }
+}
+
+/// Matches `req`'s head against `router`, populates `req.route_id`, `req.pattern`, `req.params`,
+/// `req.match_status`, and `req.allow`, and returns the matched route's [[PolicySummary]] (or
+/// `None` on `404`/`405`). Allows hosts to borrow a cached [[Router]] strictly synchronously
+/// before calling [[App.handle]] across suspension points.
+pub fn match_request(router: Router, mut req: Request) -> Option<PolicySummary> {
+    populate_request_match(router, mut req)
+    if req.match_status == 200u16 {
+        router.policy(req.route_id)
+    } else {
+        Option.None
     }
 }
 

@@ -322,6 +322,8 @@ priv fn dev_finish_unit_input(move defs: blood.link.DirectUnitInputDefs, u: Dire
     defs.input.uses_arena_cone = u.uses_arena_cone
     defs.input.uses_frame_cone = u.uses_frame_cone
     defs.input.elide_heap_deadline = u.elide_heap_deadline
+    defs.input.may_suspend = u.may_suspend
+    defs.input.suspend_indirect = u.suspend_indirect
     defs.input.source = u.source.clone()
     (defs.input, process)
 }

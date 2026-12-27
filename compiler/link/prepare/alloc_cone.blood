@@ -25,9 +25,10 @@ pub struct UnitConeSeeds {
     pub arena: bool
     pub frame: bool
     pub alloc: bool
+    pub suspend: bool = false
 }
 
-priv const DIRTY_CONE_SEEDS: UnitConeSeeds = UnitConeSeeds { arena: true, frame: true, alloc: true }
+priv const DIRTY_CONE_SEEDS: UnitConeSeeds = UnitConeSeeds { arena: true, frame: true, alloc: true, suspend: false }
 
 /// Whether [[cone_ids_from_seeds_in]] must verify each `edges` map key matches `vals[i].id`.
 @derive(Copy)
@@ -45,6 +46,22 @@ pub struct UnitConesResult {
     pub arena_cone: Set<UnitId>,
     pub frame_cone: Set<UnitId>,
     pub alloc_cone: Set<UnitId>,
+    pub suspend_cone: Set<UnitId> = Set.new(),
+    pub suspend_indirect: bool = false,
+}
+
+/// Whether `f` directly contains a suspending host operation (`BirOp.CCall` with `sig.may_suspend`).
+/// Native futex `BirOp.Park` is excluded from the Wasm32 host-suspension cone because single-threaded
+/// Wasm32 `Mutex` locks cannot park across host suspension points.
+pub fn fn_local_may_suspend(f: compiler.BirFunction) -> bool {
+    for blk in f.blocks {
+        for inst in blk.insts {
+            if inst.op is compiler.BirOp.CCall { sig, .. } && sig.may_suspend {
+                return true
+            }
+        }
+    }
+    false
 }
 
 /// `alloc_cone` paired with each transitively dirty unit's shortest-hop callee toward a local
@@ -718,9 +735,11 @@ priv fn cone_ids_from_seeds_in(
     let in_arena = Vec.filled(n, false)
     let in_frame = Vec.filled(n, false)
     let in_alloc = Vec.filled(n, false)
+    let in_susp = Vec.filled(n, false)
     let q_arena: Vec<u32> = []
     let q_frame: Vec<u32> = []
     let q_alloc: Vec<u32> = []
+    let q_susp: Vec<u32> = []
     for i in 0..n {
         let e = vals[i]
         let ui = i.to_u32()
@@ -743,17 +762,56 @@ priv fn cone_ids_from_seeds_in(
             in_alloc[i] = true
             q_alloc.push(ui)
         }
+        if seed.suspend {
+            in_susp[i] = true
+            q_susp.push(ui)
+        }
     }
     let no_wit: Vec<u32> = []
     let ca = cone_propagate_fifo(g.rev, mut in_arena, mut q_arena, mut no_wit, false)
     let cf = cone_propagate_fifo(g.rev, mut in_frame, mut q_frame, mut no_wit, false)
     let cal = cone_propagate_fifo(g.rev, mut in_alloc, mut q_alloc, mut no_wit, false)
+    let suspend_indirect: bool = false
+    let suspend_cone: Set<UnitId> = if q_susp.len() > 0u64 {
+        let cs = cone_propagate_fifo(g.rev, mut in_susp, mut q_susp, mut no_wit, false)
+        // Only treat indirect `CallFn` sites as suspending if at least one address-taken closure
+        // (`make_fn_targets`) in the bundle actually sits inside `suspend_cone`.
+        let susp_set = cone_mark_to_set(g.id_of, in_susp.view_of(), cs)
+        let any_closure_susp: bool = false
+        for i in 0..n {
+            for tid in vals[i].make_fn_targets {
+                if susp_set.contains(tid) { any_closure_susp = true; break }
+            }
+            if any_closure_susp { break }
+        }
+        if any_closure_susp {
+            suspend_indirect = true
+            for i in 0..n {
+                if !in_susp[i] && (vals[i].indirect_calls is .CallsClosures) {
+                    in_susp[i] = true
+                    q_susp.push(i.to_u32())
+                }
+            }
+            if q_susp.len() > 0u64 {
+                let cs2 = cone_propagate_fifo(g.rev, mut in_susp, mut q_susp, mut no_wit, false)
+                cone_mark_to_set(g.id_of, in_susp.view_of(), cs + cs2)
+            } else {
+                susp_set
+            }
+        } else {
+            susp_set
+        }
+    } else {
+        Set.new<UnitId>()
+    }
     UnitConesResult {
         step_cone,
         step_impure,
         arena_cone: cone_mark_to_set(g.id_of, in_arena.view_of(), ca),
         frame_cone: cone_mark_to_set(g.id_of, in_frame.view_of(), cf),
         alloc_cone: cone_mark_to_set(g.id_of, in_alloc.view_of(), cal),
+        suspend_cone,
+        suspend_indirect,
     }
 }
 
@@ -828,6 +886,16 @@ pub fn cone_ids_with_alloc(
     local_frame: Map<UnitId, bool>,
     local_alloc: Map<UnitId, bool>,
 ) -> UnitConesResult {
+    cone_ids_with_suspend(edges, local_arena, local_frame, local_alloc, Map.new<UnitId, bool>())
+}
+
+pub fn cone_ids_with_suspend(
+    edges: Map<UnitId, UnitEdges>,
+    local_arena: Map<UnitId, bool>,
+    local_frame: Map<UnitId, bool>,
+    local_alloc: Map<UnitId, bool>,
+    local_suspend: Map<UnitId, bool>,
+) -> UnitConesResult {
     let vals = edges.values_view()
     let seeds = Vec.with_capacity<UnitConeSeeds>(vals.len())
     for e in vals {
@@ -835,6 +903,7 @@ pub fn cone_ids_with_alloc(
             arena: local_arena.get_cloned(e.id) ?? true,
             frame: local_frame.get_cloned(e.id) ?? true,
             alloc: local_alloc.get_cloned(e.id) ?? true,
+            suspend: local_suspend.get_cloned(e.id) ?? false,
         })
     }
     cone_ids_from_seeds_in(edges, seeds.view_of(), .ByValueId)

@@ -1631,6 +1631,36 @@ test "link_knobs_of_flags extracts last -O0..-O3 and link_wasm_args/argv honor i
     }
 }
 
+test "link_wasm_args_with honors WasmMemoryMode.Import and custom wasm_stack_size" {
+    assert wasm_stack_size_valid(65536u64)
+    assert wasm_stack_size_valid(131072u64)
+    assert wasm_stack_size_valid(1048576u64)
+    assert !wasm_stack_size_valid(32768u64)
+    assert !wasm_stack_size_valid(65537u64)
+    assert !wasm_stack_size_valid(134217728u64)
+
+    let imp = link_wasm_args_with(WASM32_UNKNOWN, LinkKind.CDylib, EmitPurpose.Release, false, .None, WasmMemoryMode.Import, .Some(131072u64))
+    assert imp.contains("--import-memory")
+    assert !imp.contains("--export-memory")
+    assert imp.contains("--export-if-defined=__blood_wasm_reset")
+    assert imp.contains("stack-size=131072")
+    assert !imp.contains(WASM_STACK_SIZE_ARG)
+
+    let plan = LinkPlan {
+        objects: ["a.o"],
+        out_path: "out/a.wasm",
+        purpose: EmitPurpose.Dev,
+        target: WASM32_UNKNOWN,
+        kind: LinkKind.CDylib,
+        wasm_memory: WasmMemoryMode.Import,
+        wasm_stack_size: .Some(262144u64),
+    }
+    let argv = link_wasm_argv(plan, LinkInputs {}, "r.rsp", "r.tmp")
+    assert argv.contains("--import-memory") && !argv.contains("--export-memory")
+    assert argv.contains("--export-if-defined=__blood_wasm_reset")
+    assert argv.contains("stack-size=262144")
+}
+
 test "drive test_runner: an Android CDylib link emits 16 KiB page alignment, soname, scoped libm, and --undefined-version" {
     let plan = LinkPlan {
         objects: ["/o/a.o"],

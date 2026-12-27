@@ -50,6 +50,23 @@ priv const SUSP_FIBER_PARK_TIMEOUT_SYM: SymbolHash = symbol_hash(public_symbol("
 priv const SUSP_WAIT_FLAG_TIMEOUT_SYM: SymbolHash = symbol_hash(public_symbol("std.sync.WaitFlag.wait_timeout"))
 priv const SUSP_WAIT_FLAG_CANCEL_SYM: SymbolHash = symbol_hash(public_symbol("std.sync.WaitFlag.wait_cancel"))
 
+/// Built-in non-reentrant mutex acquire/release runtime hooks tracked as compile-time suspend barriers.
+priv const SUSP_MUTEX_LOCK_LINKED_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.mutex_lock_linked"))
+priv const SUSP_MUTEX_TRY_LOCK_LINKED_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.mutex_try_lock_linked"))
+priv const SUSP_MUTEX_UNLOCK_LINKED_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.mutex_unlock_linked"))
+priv const SUSP_MUTEX_LOCK_LINKED_STD_SYM: SymbolHash = symbol_hash(public_symbol("std.sync.mutex_lock_linked"))
+priv const SUSP_MUTEX_TRY_LOCK_LINKED_STD_SYM: SymbolHash = symbol_hash(public_symbol("std.sync.mutex_try_lock_linked"))
+priv const SUSP_MUTEX_LOCK_AT_LINKED_STD_SYM: SymbolHash = symbol_hash(public_symbol("std.sync.mutex_lock_at_linked"))
+priv const SUSP_MUTEX_UNLOCK_LINKED_STD_SYM: SymbolHash = symbol_hash(public_symbol("std.sync.mutex_unlock_linked"))
+priv const SUSP_MUTEX_RAW_TRY_LOCK_LINKED_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.mutex_raw_try_lock_linked"))
+priv const SUSP_MUTEX_RAW_SWAP_LOCK_LINKED_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.mutex_raw_swap_lock_linked"))
+priv const SUSP_MUTEX_RAW_UNLOCK_LINKED_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.mutex_raw_unlock_linked"))
+priv const SUSP_MUTEX_LOCK_AT_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.mutex_lock_at"))
+priv const SUSP_MUTEX_TRY_LOCK_AT_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.mutex_try_lock_at"))
+priv const SUSP_MUTEX_UNLOCK_AT_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.mutex_unlock_at"))
+priv const SUSP_MUTEX_LOCK_RAW_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.mutex_lock_raw"))
+priv const SUSP_MUTEX_UNLOCK_RAW_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.mutex_unlock_raw"))
+
 /// Maximum tracked `ArenaSave` nesting depth before transitioning to absorbing `ArenaState.Unknown`.
 priv const SUSP_ARENA_DEPTH_CAP: u64 = 64u64
 
@@ -66,6 +83,8 @@ pub struct SuspendCallSite {
 pub enum SuspendReason {
     None,
     LeafPark,
+    /// Host-driven suspending foreign import (`BirOp.CCall` with `sig.may_suspend == true`).
+    LeafHostImport,
     LeafSymbol { sym: SymbolHash },
     LeafDef { def: u32 },
     ExternalSummary { sym: SymbolHash },
@@ -88,6 +107,8 @@ pub enum SuspendBarrierKind {
     SyncCallback,
     /// `BirOp.CCall` callback target crossing a synchronous foreign frame is suspending or unknown.
     ForeignCallback,
+    /// Suspending instruction executed while a non-reentrant mutex lock is held.
+    MutexHeld,
 }
 
 /// One suspend-barrier violation reported by [[suspend_analysis_run]].
@@ -127,6 +148,17 @@ pub struct SuspendConfig {
     pub sync_only_defs: Set<u32> = Set.new(),
     /// When `true` (default, fail-closed), any external callee without a summary may suspend.
     pub unknown_extern_suspends: bool = true,
+    /// When `true` (default, fail-closed), any non-`sync` indirect `BirOp.CallFn` may suspend.
+    pub unknown_indirect_suspends: bool = true,
+    /// When `true` (default), native futex `BirOp.Park` and built-in `park_u32`/`fiber_*` primitives
+    /// suspend; set `false` on single-threaded Wasm32 where only `@suspend` host calls park.
+    pub park_suspends: bool = true,
+    /// Def-keyed unconditional non-reentrant lock or scoped-lease acquire callees.
+    pub def_lock_acquire: Set<u32> = Set.new(),
+    /// Def-keyed conditional (`try_*`) non-reentrant lock or scoped-lease acquire callees.
+    pub def_try_lock_acquire: Set<u32> = Set.new(),
+    /// Def-keyed non-reentrant lock or scoped-lease release callees.
+    pub def_lock_release: Set<u32> = Set.new(),
 }
 
 /// Result of running [[suspend_analysis_run]] over a `BirModule`.
@@ -215,7 +247,7 @@ priv fn classify_explicit_seed(m: BirModule, cfg: SuspendConfig, def: u32) -> Su
     if cfg.def_may_suspend.contains(def) { return SuspendReason.ExternalDefSummary { def } }
     match ref_sym_for_def(m, def) {
         .Some(sym) => {
-            if bir_is_builtin_suspend_sym(sym) || cfg.leaf_syms.contains(sym) {
+            if (cfg.park_suspends && bir_is_builtin_suspend_sym(sym)) || cfg.leaf_syms.contains(sym) {
                 return SuspendReason.LeafSymbol { sym }
             }
             if cfg.external_may_suspend.contains(sym) {
@@ -443,10 +475,277 @@ priv fn arena_entry_states(f: BirFunction) -> Vec<ArenaState> {
     states
 }
 
-/// Computes `Suspends` inference over `m.functions` via [[csr_sccs]] in reverse topological order
-/// and collects per-function suspending sites plus `Arena`, `SyncCallback`, and `ForeignCallback`
-/// barrier violations.
-priv fn suspend_analysis_run(m: BirModule, cfg: SuspendConfig) -> SuspendAnalysis {
+/// Lock/lease delta for `callee`: `+1` = unconditional acquire, `+2` = conditional `try_*` acquire,
+/// `-1` = release, `0` = unrelated.
+priv fn susp_mutex_delta(m: BirModule, cfg: SuspendConfig, callee: u32) -> i32 {
+    if cfg.def_lock_acquire.contains(callee) { return 1i32 }
+    if cfg.def_try_lock_acquire.contains(callee) { return 2i32 }
+    if cfg.def_lock_release.contains(callee) { return -1i32 }
+    if ref_sym_for_def(m, callee) is .Some(sym) {
+        if sym == SUSP_MUTEX_LOCK_LINKED_SYM || sym == SUSP_MUTEX_LOCK_LINKED_STD_SYM
+            || sym == SUSP_MUTEX_LOCK_AT_LINKED_STD_SYM || sym == SUSP_MUTEX_LOCK_AT_SYM
+            || sym == SUSP_MUTEX_LOCK_RAW_SYM {
+            return 1i32
+        }
+        if sym == SUSP_MUTEX_TRY_LOCK_LINKED_SYM || sym == SUSP_MUTEX_TRY_LOCK_LINKED_STD_SYM
+            || sym == SUSP_MUTEX_RAW_TRY_LOCK_LINKED_SYM || sym == SUSP_MUTEX_RAW_SWAP_LOCK_LINKED_SYM
+            || sym == SUSP_MUTEX_TRY_LOCK_AT_SYM {
+            return 2i32
+        }
+        if sym == SUSP_MUTEX_UNLOCK_LINKED_SYM || sym == SUSP_MUTEX_UNLOCK_LINKED_STD_SYM
+            || sym == SUSP_MUTEX_RAW_UNLOCK_LINKED_SYM || sym == SUSP_MUTEX_UNLOCK_AT_SYM
+            || sym == SUSP_MUTEX_UNLOCK_RAW_SYM {
+            return -1i32
+        }
+    }
+    0i32
+}
+
+priv fn fn_has_mutex_ops(m: BirModule, cfg: SuspendConfig, f: BirFunction) -> bool {
+    for blk in f.blocks {
+        for inst in blk.insts {
+            if inst.op is BirOp.Call { callee, .. } && susp_mutex_delta(m, cfg, callee) != 0i32 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@inline
+priv fn mutex_depth_inc(d: i32) -> i32 {
+    if d >= 0i32 && d < 65i32 { if d < 64i32 { d + 1i32 } else { 65i32 } } else { d }
+}
+
+@inline
+priv fn mutex_depth_dec(d: i32) -> i32 {
+    if d > 0i32 && d < 65i32 { d - 1i32 } else { d }
+}
+
+@inline
+priv fn mutex_depth_join(cur: i32, incoming: i32) -> i32 {
+    if cur < 0i32 { incoming }
+    else if cur == incoming { cur }
+    else if cur == 0i32 || incoming == 0i32 { if cur > incoming { cur } else { incoming } }
+    else { 65i32 }
+}
+
+@derive(Eq, Copy)
+priv enum TryCarry {
+    None,
+    TrySlot { slot: u32 },
+    WonSlot { slot: u32 },
+}
+
+priv struct MutexDepths {
+    entry: Vec<i32>,
+    carry: Vec<TryCarry>,
+}
+
+/// Forward dataflow over lock depth (`-1` = unvisited, `0..=64` = exact held mutex/lease depth,
+/// `65` = Unknown/joined). Conditional `try_*` acquires only raise depth on their acquired edge
+/// when the block (or an immediate `Jump` target carrying the result slot) branches directly on
+/// the `won` boolean or `BoxClaim.Claimed` (variant `0`) tag; otherwise they fail closed (`+1` on
+/// all outgoing edges).
+priv fn mutex_entry_depths(m: BirModule, cfg: SuspendConfig, f: BirFunction) -> MutexDepths {
+    let nb: u64 = f.blocks.len()
+    let id_to_idx: Map<u32, u64> = Map.with_capacity(nb)
+    for bi in 0u64..nb { id_to_idx.insert(f.blocks[bi].id, bi) }
+    let entry: Vec<i32> = Vec.filled(nb, -1i32)
+    let carry: Vec<TryCarry> = Vec.filled(nb, TryCarry.None)
+    if nb == 0u64 { return MutexDepths { entry, carry } }
+    entry[0u64] = 0i32
+    let work: Vec<u64> = [0u64]
+    let in_work: Vec<bool> = Vec.filled(nb, false)
+    in_work[0u64] = true
+    let succs: Vec<u64> = Vec.new()
+    while work.len() > 0u64 {
+        let bi: u64 = try { work.pop()? } catch { std.NotFound {} => break }
+        in_work[bi] = false
+        let d: i32 = entry[bi]
+        let try_pending: bool = false
+        let try_reg: Option<u32> = Option.None
+        let try_slot: Option<u32> = Option.None
+        let won_reg: Option<u32> = Option.None
+        let won_slot: Option<u32> = Option.None
+        let not_won_reg: Option<u32> = Option.None
+        let tag_reg: Option<u32> = Option.None
+        match carry[bi] {
+            TryCarry.None => (),
+            TryCarry.TrySlot { slot } => {
+                try_pending = true
+                try_slot = Option.Some(slot)
+            },
+            TryCarry.WonSlot { slot } => {
+                try_pending = true
+                won_slot = Option.Some(slot)
+            },
+        }
+        let blk = f.blocks[bi]
+        for inst in blk.insts {
+            match inst.op {
+                BirOp.Call { dst, callee, .. } => {
+                    let delta: i32 = susp_mutex_delta(m, cfg, callee)
+                    if delta == 1i32 {
+                        d = mutex_depth_inc(d)
+                    } else if delta == 2i32 {
+                        if try_pending { d = mutex_depth_inc(d) }
+                        try_pending = true
+                        try_reg = Option.Some(dst)
+                        try_slot = Option.None
+                        won_reg = Option.None
+                        won_slot = Option.None
+                        not_won_reg = Option.None
+                        tag_reg = Option.None
+                    } else if delta == -1i32 {
+                        d = mutex_depth_dec(d)
+                    }
+                },
+                BirOp.StorePlace { place, src } => {
+                    if try_pending && place.projections.len() == 0u64 {
+                        if try_reg is .Some(r) && src == r { try_slot = Option.Some(place.root) }
+                        if won_reg is .Some(r) && src == r { won_slot = Option.Some(place.root) }
+                    }
+                },
+                BirOp.LoadPlace { dst, place } => {
+                    if try_pending {
+                        if place.projections.len() == 0u64 {
+                            if try_slot is .Some(s) && place.root == s { try_reg = Option.Some(dst) }
+                            if won_slot is .Some(s) && place.root == s { won_reg = Option.Some(dst) }
+                        } else if place.projections.len() == 1u64
+                            && place.projections[0u64] is BirProj.Field { field_idx: 0u64, .. }
+                            && try_slot is .Some(s) && place.root == s {
+                            won_reg = Option.Some(dst)
+                        }
+                    }
+                },
+                BirOp.ExtractField { dst, base, field_idx: 0u64, .. } => {
+                    if try_pending && try_reg is .Some(r) && base == r { won_reg = Option.Some(dst) }
+                },
+                BirOp.ExtractEnumTag { dst, src, .. } => {
+                    if try_pending && try_reg is .Some(r) && src == r { tag_reg = Option.Some(dst) }
+                },
+                BirOp.Unary { dst, op: BirUnaryOp.BoolNot, src, .. } => {
+                    if try_pending && won_reg is .Some(r) && src == r { not_won_reg = Option.Some(dst) }
+                },
+                BirOp.Copy { dst, src } => {
+                    if try_pending {
+                        if try_reg is .Some(r) && src == r { try_reg = Option.Some(dst) }
+                        if won_reg is .Some(r) && src == r { won_reg = Option.Some(dst) }
+                        if not_won_reg is .Some(r) && src == r { not_won_reg = Option.Some(dst) }
+                        if tag_reg is .Some(r) && src == r { tag_reg = Option.Some(dst) }
+                    }
+                },
+                _ => (),
+            }
+        }
+        let propagated: bool = false
+        if try_pending {
+            let d_acq: i32 = mutex_depth_inc(d)
+            match blk.term {
+                BirTerminator.Jump { target } => {
+                    let next_carry: TryCarry = match won_slot {
+                        .Some(slot) => TryCarry.WonSlot { slot },
+                        .None => match try_slot {
+                            .Some(slot) => TryCarry.TrySlot { slot },
+                            .None => TryCarry.None,
+                        },
+                    }
+                    if !(next_carry is TryCarry.None) {
+                        if map_get_u64(id_to_idx, target) is .Some(ti) {
+                            propagated = true
+                            let was_unvisited: bool = entry[ti] < 0i32
+                            let same_carry: bool = carry[ti] == next_carry
+                            if was_unvisited || same_carry {
+                                let next_d = mutex_depth_join(entry[ti], d)
+                                if next_d != entry[ti] || carry[ti] != next_carry {
+                                    entry[ti] = next_d
+                                    carry[ti] = next_carry
+                                    if !in_work[ti] { in_work[ti] = true; work.push(ti) }
+                                }
+                            } else {
+                                // Conflicting incoming edges: fail closed with acquired depth and clear carry.
+                                let next_d = mutex_depth_join(entry[ti], d_acq)
+                                if next_d != entry[ti] || !(carry[ti] is TryCarry.None) {
+                                    entry[ti] = next_d
+                                    carry[ti] = TryCarry.None
+                                    if !in_work[ti] { in_work[ti] = true; work.push(ti) }
+                                }
+                            }
+                        }
+                    }
+                },
+                BirTerminator.Branch { cond, then_bb, else_bb, .. } => {
+                    let match_won: bool = won_reg is .Some(r) && cond == r
+                    let match_not_won: bool = !match_won && not_won_reg is .Some(r) && cond == r
+                    if match_won || match_not_won {
+                        propagated = true
+                        let then_d: i32 = if match_won { d_acq } else { d }
+                        let else_d: i32 = if match_won { d } else { d_acq }
+                        if map_get_u64(id_to_idx, then_bb) is .Some(ti) {
+                            let next = mutex_depth_join(entry[ti], then_d)
+                            if next != entry[ti] {
+                                entry[ti] = next
+                                if !in_work[ti] { in_work[ti] = true; work.push(ti) }
+                            }
+                        }
+                        if map_get_u64(id_to_idx, else_bb) is .Some(ei) {
+                            let next = mutex_depth_join(entry[ei], else_d)
+                            if next != entry[ei] {
+                                entry[ei] = next
+                                if !in_work[ei] { in_work[ei] = true; work.push(ei) }
+                            }
+                        }
+                    }
+                },
+                BirTerminator.Switch { discr, cases, default_bb, .. } => {
+                    if tag_reg is .Some(r) && discr == r {
+                        propagated = true
+                        for ci in 0u64..cases.len() {
+                            let case_d: i32 = if cases[ci].case == 0 { d_acq } else { d }
+                            if map_get_u64(id_to_idx, cases[ci].block) is .Some(ti) {
+                                let next = mutex_depth_join(entry[ti], case_d)
+                                if next != entry[ti] {
+                                    entry[ti] = next
+                                    if !in_work[ti] { in_work[ti] = true; work.push(ti) }
+                                }
+                            }
+                        }
+                        if map_get_u64(id_to_idx, default_bb) is .Some(di) {
+                            let next = mutex_depth_join(entry[di], d)
+                            if next != entry[di] {
+                                entry[di] = next
+                                if !in_work[di] { in_work[di] = true; work.push(di) }
+                            }
+                        }
+                    }
+                },
+                _ => (),
+            }
+            if !propagated { d = d_acq }
+        }
+        if !propagated {
+            succs.clear()
+            push_term_succs(blk.term, id_to_idx, mut succs)
+            for si in succs {
+                let eff_d: i32 = if !(carry[si] is TryCarry.None) { mutex_depth_inc(d) } else { d }
+                let next = mutex_depth_join(entry[si], eff_d)
+                let cleared = !(carry[si] is TryCarry.None)
+                if next != entry[si] || cleared {
+                    entry[si] = next
+                    carry[si] = TryCarry.None
+                    if !in_work[si] {
+                        in_work[si] = true
+                        work.push(si)
+                    }
+                }
+            }
+        }
+    }
+    MutexDepths { entry, carry }
+}
+
+pub fn suspend_analysis_run(m: BirModule, cfg: SuspendConfig) -> SuspendAnalysis {
     let n: u64 = m.functions.len()
     let def_to_idx: Map<u32, u64> = Map.with_capacity(n)
     for i in 0u64..n {
@@ -491,14 +790,20 @@ priv fn suspend_analysis_run(m: BirModule, cfg: SuspendConfig) -> SuspendAnalysi
             for ii in 0u64..blk.insts.len() {
                 match blk.insts[ii].op {
                     BirOp.Park { op: ParkOp.Wait, .. } => {
-                        if !may_suspend[i] {
+                        if cfg.park_suspends && !may_suspend[i] {
                             may_suspend[i] = true
                             reasons[i] = SuspendReason.LeafPark
                         }
                     },
+                    BirOp.CCall { sig, .. } => {
+                        if sig.may_suspend && !may_suspend[i] {
+                            may_suspend[i] = true
+                            reasons[i] = SuspendReason.LeafHostImport
+                        }
+                    },
                     BirOp.CallFn { .. } => {
                         let site = SuspendCallSite { fn_def, block_id: blk.id, inst_idx: ii.to_u32() }
-                        if !cfg.sync_call_sites.contains(site) && !may_suspend[i] {
+                        if cfg.unknown_indirect_suspends && !cfg.sync_call_sites.contains(site) && !may_suspend[i] {
                             may_suspend[i] = true
                             reasons[i] = SuspendReason.IndirectCall
                         }
@@ -591,10 +896,15 @@ priv fn suspend_analysis_run(m: BirModule, cfg: SuspendConfig) -> SuspendAnalysi
         let reach = all_reach[i]
         let track_arena: bool = may_suspend[i] && arena_has_ops(f)
         let a_states: Vec<ArenaState> = if track_arena { arena_entry_states(f) } else { [] }
+        let track_mutex: bool = may_suspend[i] && fn_has_mutex_ops(m, cfg, f)
+        let m_info: MutexDepths = if track_mutex { mutex_entry_depths(m, cfg, f) } else { MutexDepths { entry: [], carry: [] } }
         for bi in 0u64..f.blocks.len() {
             if !reach[bi] { continue }
             let blk = f.blocks[bi]
             let a_st: ArenaState = if track_arena { arena_state_clone(a_states[bi]) } else { ArenaState.Unvisited }
+            let m_depth: i32 = if track_mutex {
+                if !(m_info.carry[bi] is TryCarry.None) { mutex_depth_inc(m_info.entry[bi]) } else { m_info.entry[bi] }
+            } else { 0i32 }
             for ii in 0u64..blk.insts.len() {
                 let op = blk.insts[ii].op
                 if track_arena {
@@ -606,6 +916,15 @@ priv fn suspend_analysis_run(m: BirModule, cfg: SuspendConfig) -> SuspendAnalysi
                         _ => (),
                     }
                 }
+                if track_mutex && op is BirOp.Call { callee, .. } {
+                    let delta: i32 = susp_mutex_delta(m, cfg, callee)
+                    if delta > 0i32 {
+                        m_depth = mutex_depth_inc(m_depth)
+                    } else if delta < 0i32 {
+                        m_depth = mutex_depth_dec(m_depth)
+                    }
+                }
+                let ccall_suspends: bool = false
                 match op {
                     BirOp.CCall { sig, .. } => {
                         for cbi in 0u64..sig.callbacks.len() {
@@ -628,35 +947,48 @@ priv fn suspend_analysis_run(m: BirModule, cfg: SuspendConfig) -> SuspendAnalysi
                                 },
                             }
                         }
-                        continue
+                        if sig.may_suspend {
+                            ccall_suspends = true
+                        } else {
+                            continue
+                        }
                     },
                     _ => (),
                 }
                 if !may_suspend[i] { continue }
                 let site = SuspendCallSite { fn_def, block_id: blk.id, inst_idx: ii.to_u32() }
-                let reason: SuspendReason = match op {
-                    BirOp.Park { op: ParkOp.Wait, .. } => SuspendReason.LeafPark,
-                    BirOp.CallFn { .. } => if cfg.sync_call_sites.contains(site) { SuspendReason.None } else { SuspendReason.IndirectCall },
-                    BirOp.Call { callee, .. } => {
-                        collect_call_targets(f, callee, mut targets_buf)
-                        let found_r: SuspendReason = SuspendReason.None
-                        for ti in 0u64..targets_buf.len() {
-                            let resolved: u32 = targets_buf[ti]
-                            let r: SuspendReason = match map_get_u64(def_to_idx, resolved) {
-                                .Some(dst) => if may_suspend[dst] { SuspendReason.TransitiveCall { callee_def: resolved } } else { SuspendReason.None },
-                                .None => classify_external_callee(m, cfg, resolved),
+                let reason: SuspendReason = if ccall_suspends {
+                    SuspendReason.LeafHostImport
+                } else {
+                    match op {
+                        BirOp.Park { op: ParkOp.Wait, .. } => if cfg.park_suspends { SuspendReason.LeafPark } else { SuspendReason.None },
+                        BirOp.CallFn { .. } => if !cfg.unknown_indirect_suspends || cfg.sync_call_sites.contains(site) { SuspendReason.None } else { SuspendReason.IndirectCall },
+                        BirOp.Call { callee, .. } => {
+                            collect_call_targets(f, callee, mut targets_buf)
+                            let found_r: SuspendReason = SuspendReason.None
+                            for ti in 0u64..targets_buf.len() {
+                                let resolved: u32 = targets_buf[ti]
+                                let r: SuspendReason = match map_get_u64(def_to_idx, resolved) {
+                                    .Some(dst) => if may_suspend[dst] { SuspendReason.TransitiveCall { callee_def: resolved } } else { SuspendReason.None },
+                                    .None => classify_external_callee(m, cfg, resolved),
+                                }
+                                if !(r is SuspendReason.None) { found_r = r; break }
                             }
-                            if !(r is SuspendReason.None) { found_r = r; break }
-                        }
-                        found_r
-                    },
-                    _ => SuspendReason.None,
+                            found_r
+                        },
+                        _ => SuspendReason.None,
+                    }
                 }
                 if !(reason is SuspendReason.None) {
                     suspend_sites.push(SuspendSite { site, reason })
                     if track_arena && arena_is_live(a_st) {
                         violations.push(SuspendBarrierViolation {
                             fn_def, block_id: blk.id, inst_idx: ii.to_u32(), kind: SuspendBarrierKind.Arena, reason,
+                        })
+                    }
+                    if track_mutex && m_depth > 0i32 {
+                        violations.push(SuspendBarrierViolation {
+                            fn_def, block_id: blk.id, inst_idx: ii.to_u32(), kind: SuspendBarrierKind.MutexHeld, reason,
                         })
                     }
                     if is_sync_fn {
@@ -696,4 +1028,37 @@ priv fn suspend_analysis_run(m: BirModule, cfg: SuspendConfig) -> SuspendAnalysi
     site_start.push(suspend_sites.len())
 
     SuspendAnalysis { may_suspend, reasons, suspend_sites, site_start, violations, def_to_idx }
+}
+
+/// Runs [[suspend_analysis_run]] over `m` with `f` guaranteed present as the non-stub body for
+/// `f.def` (used by per-unit emission where `m.functions[0]` may hold `self_stub_fn(f)`).
+pub fn suspend_analysis_run_fn(m: BirModule, f: BirFunction, cfg: SuspendConfig) -> SuspendAnalysis {
+    let fns: Vec<BirFunctionEntry> = Vec.with_capacity(m.functions.len() + 1u64)
+    let replaced: bool = false
+    for entry in m.functions {
+        if entry.def == f.def && !replaced {
+            fns.push(BirFunctionEntry { def: f.def, function: f.clone() })
+            replaced = true
+        } else {
+            fns.push(entry.clone())
+        }
+    }
+    if !replaced { fns.push(BirFunctionEntry { def: f.def, function: f.clone() }) }
+    let m_one = BirModule {
+        functions: move fns,
+        consts: [],
+        ..m.clone()
+    }
+    suspend_analysis_run(m_one, cfg)
+}
+
+/// Human-readable description of a [[SuspendBarrierViolation]] for compile-time diagnostics.
+pub fn suspend_violation_describe(v: SuspendBarrierViolation) -> str {
+    let what: str = match v.kind {
+        SuspendBarrierKind.Arena => "cannot suspend inside an active Arena scope",
+        SuspendBarrierKind.MutexHeld => "cannot suspend while holding a Mutex lock or scoped hot-box lease (release it before calling a suspending service)",
+        SuspendBarrierKind.SyncCallback => "cannot suspend inside a synchronous callback",
+        SuspendBarrierKind.ForeignCallback => "cannot pass a suspending callback across a foreign C boundary",
+    }
+    "${what} (at bb${v.block_id}:${v.inst_idx})"
 }

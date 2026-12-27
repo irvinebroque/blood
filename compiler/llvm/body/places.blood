@@ -788,7 +788,7 @@ priv fn walk_storage(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mu
         }
         .Dead => fail BodyGap { reason: "dead slot ${place.root} has no storage" }
         SlotStorage.IndirectPtr { cell } => {
-            if mutable { fail BodyGap { reason: "mutable walk of a borrowed pointer slot" } }
+            if mutable && !(c.f.slots[place.root.to_u64()].kind is BirSlotKind.ParamInout) { fail BodyGap { reason: "mutable walk of a borrowed pointer slot" } }
             let ln = fresh_tmp(mut fe)
             emit_ir1(mut out, fe, "  %lp_~n = load ptr, ptr ~0, align ~p\n", ln, cell)
             ir_id("%lp_", ln)

@@ -554,7 +554,7 @@ priv fn fn_check_type_layout(m: BirModule, mut memo: AbiMemo, mut seen: Set<u32>
     }
 }
 
-pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: FnAbi, ops: Vec<BirOp>, homes: FrameHomes) -> Vec<SlotStorage> fails { BodyGap } {
+pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: FnAbi, ops: Vec<BirOp>, homes: FrameHomes, cont_on: bool = false) -> Vec<SlotStorage> fails { BodyGap } {
     if !params_in_slot_order(f) { fail BodyGap { reason: "parameter slots are not in parameter order" } }
     let checked_tys: Set<u32> = Set.new()
     fn_check_type_layout(m, mut memo.abi, mut checked_tys, f.return_type, "return type")?
@@ -572,15 +572,29 @@ pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
         let by_ref: bool = slot.kind is BirSlotKind.ParamBorrow || slot.kind is BirSlotKind.ParamInout
         fn_check_type_layout(m, mut memo.abi, mut checked_tys, slot.ty, "slot $id")?
         if by_ref {
-            slots[idu] = if abi.params[p] is ParamAbi.UnpackedSlice { SlotStorage.SsaSlice { ptr: "%arg_${p}_ptr", len: "%arg_${p}_len" } }
-            else if abi.params[p] is ParamAbi.RefPtr { via: RefVia.ThinView, .. } {
+            if cont_on && (f.export_name is Option.Some) && (m.types[slot.ty.to_u64()] is BirTypeNode.Slice) && (abi.params[p] is ParamAbi.UnpackedSlice || abi.params[p] is ParamAbi.RefPtr) {
+                let sl = layout_or_gap(m, mut memo.abi, slot.ty, "slot $id")?
+                fn_frame_charge(mut frame_bytes, mut frame_align, sl.size, sl.align, "slot $id")?
+                let sname = static_slot_name(idu)
+                out.push("  "); out.push(sname); out.push(" = alloca "); push_mem_ty(mut out, m, mut memo, slot.ty); out.push(", align "); out.push_u64(sl.align); push_inst_end(mut out, fe)
+                slots[idu] = SlotStorage.Ptr { name: sname }
+            } else if cont_on && (f.export_name is Option.Some) && (abi.params[p] is ParamAbi.RefPtr) {
                 let pal = ptr_bytes(memo.abi.ptr)
                 fn_frame_charge(mut frame_bytes, mut frame_align, pal, pal, "slot $id")?
-                out.push("  %vcell_"); out.push_u64(idu); out.push(" = alloca ptr, align "); out.push_u64(pal); push_inst_end(mut out, fe)
-                out.push("  store ptr "); out.push(static_arg_name(p)); out.push(", ptr %vcell_"); out.push_u64(idu); out.push(", align "); out.push_u64(pal); push_inst_end(mut out, fe)
-                let cell: str = "%vcell_"; cell.push_u64(idu)
-                SlotStorage.SsaView { ptr: static_arg_name(p), cell }
-            } else { SlotStorage.Ptr { name: static_arg_name(p) } }
+                let cell: str = "%lptr_"; cell.push_u64(idu)
+                out.push("  "); out.push(cell); out.push(" = alloca ptr, align "); out.push_u64(pal); push_inst_end(mut out, fe)
+                slots[idu] = SlotStorage.IndirectPtr { cell }
+            } else {
+                slots[idu] = if abi.params[p] is ParamAbi.UnpackedSlice { SlotStorage.SsaSlice { ptr: "%arg_${p}_ptr", len: "%arg_${p}_len" } }
+                else if abi.params[p] is ParamAbi.RefPtr { via: RefVia.ThinView, .. } {
+                    let pal = ptr_bytes(memo.abi.ptr)
+                    fn_frame_charge(mut frame_bytes, mut frame_align, pal, pal, "slot $id")?
+                    out.push("  %vcell_"); out.push_u64(idu); out.push(" = alloca ptr, align "); out.push_u64(pal); push_inst_end(mut out, fe)
+                    out.push("  store ptr "); out.push(static_arg_name(p)); out.push(", ptr %vcell_"); out.push_u64(idu); out.push(", align "); out.push_u64(pal); push_inst_end(mut out, fe)
+                    let cell: str = "%vcell_"; cell.push_u64(idu)
+                    SlotStorage.SsaView { ptr: static_arg_name(p), cell }
+                } else { SlotStorage.Ptr { name: static_arg_name(p) } }
+            }
         } else if own && m.types[slot.ty.to_u64()] is BirTypeNode.Slice && slice_stays_ssa(ops, id) {
             slots[idu] = SlotStorage.SsaSlice { ptr: "%arg_${p}_ptr", len: "%arg_${p}_len" }
         } else {
@@ -588,7 +602,7 @@ pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
                 fn_frame_charge(mut frame_bytes, mut frame_align, 16u64, 8u64, "param $p")?
                 out.push("  %pbuf_"); out.push_u64(p); out.push(" = alloca { i64, i64 }, align 8"); push_inst_end(mut out, fe)
             }
-            if own && abi.params[p] is ParamAbi.AggregateByMovePtr { .. } {
+            if own && !cont_on && abi.params[p] is ParamAbi.AggregateByMovePtr { .. } {
                 // A moved aggregate is bound to the caller's own place: no entry cell and no copy, so
                 // a write or a volatile wipe through this slot reaches the caller's bytes.
                 slots[idu] = SlotStorage.Ptr { name: static_arg_name(p) }
@@ -597,7 +611,7 @@ pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
                     out.push("  %full_"); out.push_u64(idu); out.push(" = alloca i1, align 1"); push_inst_end(mut out, fe)
                     out.push("  store i1 false, ptr %full_"); out.push_u64(idu); out.push(", align 1"); push_inst_end(mut out, fe)
                 }
-            } else if homes.slots[idu] is SlotHome.Own {
+            } else if homes.slots[idu] is SlotHome.Own || (cont_on && own && abi.params[p] is ParamAbi.AggregateByMovePtr { .. }) {
                 let sl = layout_or_gap(m, mut memo.abi, slot.ty, "slot $id")?
                 let align = sl.align
                 fn_frame_charge(mut frame_bytes, mut frame_align, sl.size, align, "slot $id")?
@@ -822,7 +836,7 @@ priv fn push_moved_slice_len_assume(mut out: str, fe: FnEmitter, m: BirModule, m
     }
 }
 
-pub fn fn_bind_params(mut out: str, fe: FnEmitter, m: BirModule, mut memo: AbiMemo, f: BirFunction, abi: FnAbi, slots: Vec<SlotStorage>) {
+pub fn fn_bind_params(mut out: str, fe: FnEmitter, m: BirModule, mut memo: AbiMemo, f: BirFunction, abi: FnAbi, slots: Vec<SlotStorage>, cont_on: bool = false) {
     for i in 0..f.params.len() {
         let p: BirParam = f.params[i]
         let sa: SizeAlign = type_size_align(m, mut memo, p.ty)
@@ -833,8 +847,23 @@ pub fn fn_bind_params(mut out: str, fe: FnEmitter, m: BirModule, mut memo: AbiMe
                 out.push("  "); out.push(len); out.push(" = extractvalue { ptr, i64 } "); out.push(an); out.push(", 1"); push_inst_end(mut out, fe)
                 push_moved_slice_len_assume(mut out, fe, m, mut memo, p.ty, i, len)
             }
-            .SsaView | .IndirectPtr | .Dead => ()
+            .IndirectPtr { cell } => if cont_on && (f.export_name is Option.Some) && (abi.params[i] is ParamAbi.RefPtr) {
+                let pal = ptr_bytes(memo.ptr)
+                out.push("  store ptr "); out.push(static_arg_name(i)); out.push(", ptr "); out.push(cell); out.push(", align "); out.push_u64(pal); push_inst_end(mut out, fe)
+            }
+            .SsaView | .Dead => ()
             SlotStorage.Ptr { name } => match abi.params[i] {
+                ParamAbi.UnpackedSlice => if cont_on && (f.export_name is Option.Some) {
+                    let pal = ptr_bytes(memo.ptr)
+                    let idx_ty = ptr_idx_ty(fe.ptr_width)
+                    out.push("  %eslp_"); out.push_u64(i); out.push(" = getelementptr inbounds { ptr, i64 }, ptr "); out.push(name); out.push(", "); out.push(idx_ty); out.push(" 0, i32 0"); push_inst_end(mut out, fe)
+                    out.push("  store ptr %arg_"); out.push_u64(i); out.push("_ptr, ptr %eslp_"); out.push_u64(i); out.push(", align "); out.push_u64(pal); push_inst_end(mut out, fe)
+                    out.push("  %esll_"); out.push_u64(i); out.push(" = getelementptr inbounds { ptr, i64 }, ptr "); out.push(name); out.push(", "); out.push(idx_ty); out.push(" 0, i32 1"); push_inst_end(mut out, fe)
+                    out.push("  store i64 %arg_"); out.push_u64(i); out.push("_len, ptr %esll_"); out.push_u64(i); out.push(", align 8"); push_inst_end(mut out, fe)
+                }
+                ParamAbi.RefPtr { align, .. } => if cont_on && (f.export_name is Option.Some) && (m.types[p.ty.to_u64()] is BirTypeNode.Slice) && sa.size > 0u64 {
+                    push_memcpy(mut out, fe, name, sa.align, static_arg_name(i), align, sa.size)
+                }
                 ParamAbi.Scalar { value: av } => {
                     let an = static_arg_name(i)
                     let llvm_ty = llvm_value_ty(av)
@@ -850,7 +879,9 @@ pub fn fn_bind_params(mut out: str, fe: FnEmitter, m: BirModule, mut memo: AbiMe
                     let pbuf: str = "%pbuf_"; pbuf.push_u64(i)
                     push_memcpy(mut out, fe, name, sa.align, pbuf, 8, sa.size)
                 }
-                _ => ()
+                ParamAbi.AggregateByMovePtr { size, align, .. } => if cont_on && size > 0u64 {
+                    push_memcpy(mut out, fe, name, sa.align, static_arg_name(i), align, size)
+                }
             }
         }
     }

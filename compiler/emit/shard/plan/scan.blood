@@ -557,6 +557,7 @@ priv struct UncachedScanRow {
     priv local_frame: bool
     priv local_may_alloc: bool
     priv has_heap_budget: bool
+    priv local_may_suspend: bool = false
     priv wops: u64
     priv inline_class: ScanInlineClass
     priv calls: Vec<(blood.link.UnitId, u64)>
@@ -605,6 +606,8 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
                 rleaf = Option.Some(sm)
             }
         }
+        let local_may_suspend = blood.link.fn_local_may_suspend(dec.function)
+        if local_may_suspend { rleaf = Option.None }
         let reach = emit_target_reach_scan(dec.function, dec.types, dec.refs, target_opt)
         reaches.push(move reach)
         unit_edges.push(emit_unit_edges(cu.id, dec.function, dec.refs)?)
@@ -617,6 +620,7 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
             local_frame: local.frame,
             local_may_alloc: alloc_facts.local_may_alloc,
             has_heap_budget: alloc_facts.has_heap_budget,
+            local_may_suspend,
             wops: rw,
             inline_class: ric,
             calls: rcalls,
@@ -629,6 +633,7 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
     let local_arena = Map.new<blood.link.UnitId, bool>()
     let local_frame = Map.new<blood.link.UnitId, bool>()
     let local_alloc = Map.new<blood.link.UnitId, bool>()
+    let local_suspend = Map.new<blood.link.UnitId, bool>()
     let heap_budget_units = Set.new<blood.link.UnitId>()
     let arena = ArenaUse.Absent; let proc = blood.link.ProcessUse.Absent
     let arena_pre_adopt = false
@@ -650,6 +655,8 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
         local_frame.insert(uid, row.local_frame)
         let prev_alloc = local_alloc.get_cloned(uid) ?? false
         local_alloc.insert(uid, row.local_may_alloc || prev_alloc)
+        let prev_susp = local_suspend.get_cloned(uid) ?? false
+        local_suspend.insert(uid, row.local_may_suspend || prev_susp)
         if row.has_heap_budget { let _ = heap_budget_units.insert(uid) }
         if collect_leaves {
             wops.insert(uid, row.wops)
@@ -662,13 +669,14 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
         edges.insert(uid, ue)
         i += 1u64
     }
-    let cones = blood.link.cone_ids_with_alloc(edges, local_arena, local_frame, local_alloc)
+    let cones = blood.link.cone_ids_with_suspend(edges, local_arena, local_frame, local_alloc, local_suspend)
     (EmitFlags {
         arena, process: proc, arena_pre_adopt,
         step_cone: cones.step_cone, step_impure: cones.step_impure,
         arena_cone: cones.arena_cone, frame_cone: cones.frame_cone,
         alloc_cone: cones.alloc_cone, heap_budget_units, target_dead_units: dead,
         unit_binds_objc,
+        suspend_cone: cones.suspend_cone, suspend_indirect: cones.suspend_indirect,
     }, leaves, ReleaseShardHints { wops, calls, inline_class })
 }
 
@@ -892,21 +900,24 @@ priv fn emit_build_frozen_table(
     step_impure: Set<blood.link.UnitId>,
     drain_cache: bool,
     mut cache: Map<blood.link.UnitId, ResolvedCallee>,
+    suspend_cone: Set<blood.link.UnitId> = Set.new(),
 ) -> EmitFrozenTable fails { EmitFault } {
     let rt_by_name: Vec<FrozenRtNameEntry> = Vec.with_capacity(prog.rt_by_name.len())
     for k in compiler.sorted_text(prog.rt_by_name.keys_view()) { if prog.rt_by_name.get_cloned(k) is Option.Some(id) { rt_by_name.push(FrozenRtNameEntry { name: k.clone(), id }) } }
     let callees: Vec<FrozenCalleeEntry> = Vec.with_capacity(prog.units.len())
     let has_step = step_impure.len() > 0
+    let has_susp = suspend_cone.len() > 0
     for i in 0..prog.units.len() {
         let uid = prog.units[i].id
         let rc = if drain_cache { cache.remove(uid) ?? emit_resolve_callee_with(prog, i, const_by_hash, mut cache)? } else { emit_resolve_callee_with(prog, i, const_by_hash, mut cache)? }
         let abi = rc.abi
-        if has_step && step_impure.contains(uid) { abi.memory = .Impure; abi.willreturn = false }
-        callees.push(FrozenCalleeEntry { id: uid, abi, failure: rc.failure, switch_arm_inline: rc.switch_arm_inline })
+        let is_susp = has_susp && suspend_cone.contains(uid)
+        if (has_step && step_impure.contains(uid)) || is_susp { abi.memory = .Impure; abi.willreturn = false }
+        callees.push(FrozenCalleeEntry { id: uid, abi, failure: rc.failure, switch_arm_inline: rc.switch_arm_inline && !is_susp, may_suspend: is_susp })
     }
-    if has_step {
+    if has_step || has_susp {
         for rc in mut rt_callees {
-            if step_impure.contains(rc.id) { rc.memory = .Impure; rc.willreturn = false }
+            if (has_step && step_impure.contains(rc.id)) || (has_susp && suspend_cone.contains(rc.id)) { rc.memory = .Impure; rc.willreturn = false }
         }
     }
     EmitFrozenTable { target: prog.target.clone(), emitter, unchecked_bounds: false, recoverable_handles: false, rt_mode: prog.rt_mode, rt_bindings, rt_callees, rt_failures, rt_by_name, callees, consts, nominals, labels, nominal_labels: nom_label_rows, apple_objc, simd_isa, target_attrs }

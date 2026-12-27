@@ -1465,3 +1465,408 @@ priv fn attach_export_wrapper_debug(
     }
     out
 }
+
+/// Compiler-generated Wasm32 resumable `@export` entry points for one `may_suspend` exported
+/// function: `<name>_start`, `<name>_resume`, and `<name>_cancel`.
+pub struct WasmResumableExportIr {
+    pub start_ir: str,
+    pub resume_ir: str,
+    pub cancel_ir: str,
+}
+
+priv fn wasm_resumable_ret_align(plan: ExportSigPlan, sa: CSigAbi, target: LlvmTarget) -> u64 {
+    match plan.ret {
+        ExportRet.Void | ExportRet.Bool => 1u64
+        ExportRet.Scalar { scalar } | ExportRet.EnumTag { scalar } => scalar_layout(scalar).align
+        ExportRet.Handle { .. } => ptr_bytes(target_ptr_width(target))
+        ExportRet.TargetInt { kind, signed } => scalar_layout(c_target_int_scalar(target, kind, signed)).align
+        ExportRet.StructVal { .. } => match sa.ret {
+            Option.Some(ra) => ra.align
+            Option.None => 4u64
+        }
+    }
+}
+
+priv fn wasm_resumable_dummy_call_args(
+    m: BirModule, mut memo: EmitMemo, abi: FnAbi, f: BirFunction,
+    blame_sym: str, mut allocas: str, mut call_args: Vec<str>,
+) fails { BodyGap } {
+    let pw = memo.abi.ptr
+    for i in 0..abi.params.len() {
+        match abi.params[i] {
+            ParamAbi.Scalar { value: av } => {
+                call_args.push("${llvm_value_ty(av)} ${llvm_zero_value(av)}")
+            }
+            ParamAbi.Coerced => call_args.push("{ i64, i64 } zeroinitializer")
+            ParamAbi.UnpackedSlice { elem_align, access, .. } => {
+                call_args.push(if access.is_writable() { "ptr align $elem_align null" } else { "ptr readonly align $elem_align null" })
+                call_args.push("i64 0")
+            }
+            ParamAbi.RefPtr { align, .. } => {
+                let al = if align > 0u64 { align } else { 1u64 }
+                let sz: u64 = if i < f.params.len() {
+                    let s = type_size_align(m, mut memo.abi, f.params[i].ty).size
+                    if s > 0u64 { s } else { 1u64 }
+                } else { 8u64 }
+                allocas.push("  %cdm_$i = alloca [$sz x i8], align $al\n")
+                call_args.push("ptr nonnull align $al %cdm_$i")
+            }
+            ParamAbi.AggregateByMovePtr { size, align, .. } => {
+                let al = if align > 0u64 { align } else { 1u64 }
+                let sz = if size > 0u64 { size } else { 1u64 }
+                allocas.push("  %cdm_$i = alloca [$sz x i8], align $al\n")
+                call_args.push("ptr nonnull align $al %cdm_$i")
+            }
+        }
+    }
+    if abi.caller_site {
+        call_args.push("ptr nonnull $blame_sym")
+        call_args.push("i32 -1")
+    }
+    let _ = pw
+}
+
+priv fn wasm_resumable_emit_inner_call(
+    m: BirModule, mut memo: EmitMemo, target: LlvmTarget, f: BirFunction, abi: FnAbi,
+    plan: ExportSigPlan, fn_sym: str, c_sret: bool, sret_dst: str,
+    mut t: Tramp, mut call_args: Vec<str>, mut body: str,
+) -> Option<str> fails { BodyGap } {
+    let ret = plan.ret
+    match abi.ret {
+        RetAbi.Scalar { value: av } => {
+            let llvm_ty = llvm_value_ty(av)
+            body.push("  %r = call fastcc $llvm_ty $fn_sym(${c_join(call_args)})\n")
+            if ret is ExportRet.Void { Option<str>.None }
+            else if ret is ExportRet.Handle || ret is ExportRet.StructVal {
+                let rsa = tramp_check_ty(m, mut memo.abi, f.return_type, "export return")?
+                let av_sz = tramp_abi_value_bytes(av, target_ptr_width(target))?
+                let rsz = if rsa.size > av_sz { rsa.size } else { av_sz }
+                tramp_alloca(mut t, "%rbuf", llvm_ty, rsz, rsa.align)?
+                Option<str>.Some("%rbuf")
+            } else { Option<str>.Some("%r") }
+        }
+        RetAbi.Coerced => {
+            let _ = tramp_check_ty(m, mut memo.abi, f.return_type, "export return")?
+            let ra = coerced_align(m, mut memo.abi, f.return_type)
+            tramp_alloca(mut t, "%rbuf", WORD_PAIR_TY, 16u64, ra)?
+            body.push("  %rv = call fastcc { i64, i64 } $fn_sym(${c_join(call_args)})\n")
+            Option<str>.Some("%rbuf")
+        }
+        RetAbi.Sret { ty, size, align } => {
+            let ssa = tramp_check_ty(m, mut memo.abi, ty, "export return")?
+            let llvm_ty = llvm_ty(m, mut memo, ty)
+            let dst: str = if c_sret { sret_dst.clone() } else { "%rbuf" }
+            if !c_sret {
+                let base_sz = if ssa.size > size { ssa.size } else { size }
+                let rsz = if llvm_ty == "i8" && base_sz == 0u64 { 1u64 } else { base_sz }
+                tramp_alloca(mut t, "%rbuf", llvm_ty, rsz, align)?
+            }
+            push_front(mut call_args, render_sret_arg(llvm_ty, align, SretAccess.Blood, dst))
+            body.push("  call fastcc void $fn_sym(${c_join(call_args)})\n")
+            if c_sret { Option<str>.None } else { Option<str>.Some("%rbuf") }
+        }
+    }
+}
+
+priv fn wasm_resumable_convert_and_store_ret(
+    m: BirModule, mut e: Emit, target: LlvmTarget, f: BirFunction, abi: FnAbi,
+    plan: ExportSigPlan, sa: CSigAbi, c_ret_raw: str, has_out_ptr: bool, out_ptr_ssa: str,
+    move call_val: Option<str>, bool_cbs: Vec<u64>, mut t: Tramp, mut out_body: str,
+) fails { BodyGap } {
+    // Spill raw scalar/coerced return into `%rbuf` only on the non-parked completion path.
+    match abi.ret {
+        RetAbi.Scalar { value: av } => if plan.ret is ExportRet.Handle || plan.ret is ExportRet.StructVal {
+            let llvm_ty = llvm_value_ty(av)
+            let rsa = tramp_check_ty(m, mut e.memo.abi, f.return_type, "export return")?
+            out_body.push("  store $llvm_ty %r, ptr %rbuf, align ${rsa.align}\n")
+        }
+        RetAbi.Coerced => {
+            let ra = coerced_align(m, mut e.memo.abi, f.return_type)
+            out_body.push("  store { i64, i64 } %rv, ptr %rbuf, align $ra\n")
+        }
+        RetAbi.Sret => ()
+    }
+    for j in bool_cbs {
+        out_body.push("  %pbc$j = load i8, ptr %pa$j, align 1, !range !{i8 0, i8 2}\n  store i8 %pbc$j, ptr %p$j, align 1\n")
+    }
+    let ret_ssa: Option<str> = match plan.ret {
+        ExportRet.Void => Option<str>.None
+        ExportRet.Bool | ExportRet.Scalar { .. } | ExportRet.EnumTag { .. } => call_val.clone()
+        ExportRet.Handle { nullable } => match call_val {
+            Option.Some(vp) => Option<str>.Some(tramp_handle_ret_ty(mut out_body, t, mut e.traps, m, mut e.memo, f.return_type, nullable, vp)?)
+            Option.None => Option<str>.None
+        }
+        ExportRet.TargetInt { kind, signed } => match call_val {
+            Option.Some(vp) => {
+                let word: str = if abi.ret is RetAbi.Scalar { vp.clone() } else {
+                    out_body.push("  %rti64 = load i64, ptr $vp, align 8\n")
+                    "%rti64"
+                }
+                let scalar = c_target_int_scalar(target, kind, signed)
+                if bit_width(scalar) == 64 {
+                    Option<str>.Some(word.clone())
+                } else {
+                    if signed {
+                        out_body.push("  %rtilo = icmp slt i64 $word, -2147483648\n  %rtihi = icmp sgt i64 $word, 2147483647\n  %rtibad = or i1 %rtilo, %rtihi\n")
+                    } else {
+                        out_body.push("  %rtibad = icmp ugt i64 $word, 4294967295\n")
+                    }
+                    tramp_trap_if(mut out_body, t, mut e.traps, "assertion_failed", "%rtibad", "rtiok")
+                    out_body.push("  %rti32 = trunc i64 $word to i32\n")
+                    Option<str>.Some("%rti32")
+                }
+            }
+            Option.None => Option<str>.None
+        }
+        ExportRet.StructVal { def } => match call_val {
+            Option.Some(vp) => tramp_c_struct_ret(mut out_body, mut t, m, mut e.memo, def, vp)?
+            Option.None => Option<str>.None
+        }
+    }
+    if has_out_ptr {
+        if ret_ssa is Option.Some(v) {
+            let ral = wasm_resumable_ret_align(plan, sa, target)
+            out_body.push("  %out_nn = icmp ne ptr $out_ptr_ssa, null\n  br i1 %out_nn, label %out_store, label %out_skip\nout_store:\n")
+            if plan.ret is ExportRet.Bool {
+                out_body.push("  %rb8 = zext i1 $v to i8\n  store i8 %rb8, ptr $out_ptr_ssa, align 1\n")
+            } else {
+                out_body.push("  store $c_ret_raw $v, ptr $out_ptr_ssa, align $ral\n")
+            }
+            out_body.push("  br label %out_skip\nout_skip:\n")
+        }
+    }
+}
+
+priv fn wasm_resumable_push_arena_epilogue(
+    mut blocks: Vec<(str, Vec<str>)>,
+    rt_mode: RtMode,
+    target: LlvmTarget,
+    pal: u64,
+    after_leave_insts: Vec<str>,
+) {
+    // On Wasm32 `cdylib_firewall` is false, so freestanding runtime exports `@__blood_arena_foreign_exit`.
+    let keep = cdylib_firewall(rt_mode, target)
+    let release_label: str = if keep { "release" } else { "do_free" }
+    blocks.push(("exit_arena", [
+        "%base_out = load ptr, ptr %base_ptr, align $pal",
+        "%has_arena = icmp ne ptr %base_out, null",
+        "br i1 %has_arena, label %arena_exit, label %exit_leave",
+    ]))
+    blocks.push(("arena_exit", [
+        "%drops_ptr = ${rt_tls_addr_call(rt_mode, target, "@__blood_arena_drops")}",
+        "%drops_head = load ptr, ptr %drops_ptr, align $pal",
+        "%no_drops = icmp eq ptr %drops_head, null",
+        "br i1 %no_drops, label %arena_fast, label %arena_restore",
+    ]))
+    blocks.push(("arena_fast", [
+        "store i64 %wm_in, ptr %wm_ptr, align 8",
+        "br label %arena_release_chk",
+    ]))
+    blocks.push(("arena_restore", [
+        "call void @__blood_arena_restore(i64 %wm_in) cold",
+        "br label %arena_release_chk",
+    ]))
+    blocks.push(("arena_release_chk", [
+        "br i1 %arena_owned, label %$release_label, label %exit_leave",
+    ]))
+    let helper: str = if keep { "@__blood_arena_scratch_reset" } else { "@__blood_arena_foreign_exit" }
+    blocks.push((release_label, ["call void $helper()", "br label %exit_leave"]))
+    let leave_insts: Vec<str> = ["call void @__blood_export_leave(ptr %xframe)"]
+    for ins in after_leave_insts { leave_insts.push(ins.clone()) }
+    blocks.push(("exit_leave", leave_insts))
+}
+
+/// Emits the Wasm32 compiler-generated resumable `@export` ABI triplet (`<name>_start`,
+/// `<name>_resume`, `<name>_cancel`) for a `may_suspend` exported function.
+///
+/// Protocol:
+/// - `<name>_start(<c_params...>, [ptr %__cont_out]) -> i32`: returns `0` on synchronous
+///   completion (writing any non-void non-sret result to `*%__cont_out`), or a positive
+///   single-use generation-checked continuation handle `> 0` on suspend.
+/// - `<name>_resume(i32 %handle, i64 %reply_val) -> i32`: resumes a suspended continuation,
+///   returning `0` on completion, a new positive handle `> 0` on re-suspend, or `-1` on invalid
+///   or stale handle.
+/// - `<name>_cancel(i32 %handle) -> i32`: resumes in cancel mode (`CONT_STATE_INTERRUPTED`),
+///   running `cleanup_slots`, `defer`/`errdefer`, and linear teardown before returning `0` (or
+///   `-1` on invalid/stale handle).
+/// - `@__blood_export_leave` and arena teardown execute on EVERY exit (completion, park,
+///   re-park, and cancel), leaving zero stale export frames across suspensions.
+pub fn emit_wasm_resumable_export_wrappers(
+    m: BirModule, mut e: Emit, target: LlvmTarget, f: BirFunction, abi: FnAbi,
+    fn_sym: str, unit_name: str, c_name: str, rt_mode: RtMode,
+) -> WasmResumableExportIr fails { BodyGap } {
+    require_target_ptr_width(e.memo.abi.ptr, target, "wasm resumable export ABI memo")?
+    let plan = try { classify_export_signature(m, f, c_name)? } catch {
+        ExportFault { reason } => fail BodyGap { reason }
+    }
+    let pw = target_ptr_width(target)
+    let pal = ptr_bytes(pw)
+    let sa = export_c_abi(m, mut e.memo, target, plan)?
+    let sret: ExportSret = match sa.ret {
+        Option.Some(ra) => if c_in_memory(ra) { ExportSret.InMemory } else { ExportSret.Direct }
+        Option.None => ExportSret.Direct
+    }
+    let c_sret: bool = sret is ExportSret.InMemory
+    let has_out_ptr: bool = !(plan.ret is ExportRet.Void) && !c_sret
+    let link = rt_visibility(rt_mode)
+    let owned_sentinel: str = export_frame_sentinel_ir(pal, EXPORT_FRAME_ARENA_OWNED)
+    let strip_blame = e.md.mode is LocateMode.Strip
+    let blame_sym = if strip_blame { ANON_FN_SYM } else { memo_blame_symbol(m, e.memo, f.def)? }
+    if abi.caller_site && strip_blame { let _ = intern_anon_fn(mut e.traps, target) }
+
+    // Track arena TLS globals & declare continuation runtime hooks.
+    track_tls(mut e.memo, ["@__blood_arena_base", "@__blood_arena_wm", "@__blood_arena_drops"])
+    e.traps.sites.push(rt_cell_row(rt_mode, target, .Tls))
+    e.traps.sites.push(decl_row("@__blood_export_enter", "declare ${link}void @__blood_export_enter(ptr, ptr, i64) nounwind"))
+    e.traps.sites.push(decl_row("@__blood_export_leave", "declare ${link}void @__blood_export_leave(ptr) nounwind"))
+    e.traps.sites.push(decl_row("@__blood_cont_park", "declare void @__blood_cont_park(i32) nounwind"))
+    e.traps.sites.push(decl_row("@__blood_cont_park_finish", "declare ${link}i32 @__blood_cont_park_finish(ptr) noinline nounwind"))
+    e.traps.sites.push(decl_row("@__blood_cont_resume_begin", "declare ${link}i32 @__blood_cont_resume_begin(i32, i64, i32) noinline nounwind"))
+    e.traps.sites.push(decl_row("@__blood_cont_slot_sret", "declare ${link}ptr @__blood_cont_slot_sret(i32) nounwind"))
+    e.traps.sites.push(decl_row("@__blood_cont_resume_end", "declare ${link}i32 @__blood_cont_resume_end(i32, i32) noinline nounwind"))
+    e.traps.sites.push(decl_row("@__blood_cont_last_effect", "declare i32 @__blood_cont_last_effect() nounwind"))
+    e.traps.sites.push(decl_row("@__blood_cont_live_count", "declare i32 @__blood_cont_live_count() nounwind"))
+
+    // ---- 1. `<name>_start` ----
+    let t_s = Tramp { allocas: "", site_fn: blame_sym.clone(), target, signal_safe: false }
+    fn_frame_charge(mut t_s.frame_bytes, mut t_s.frame_align, EXPORT_FRAME_WORDS * 8u64, 8u64, "resumable export")?
+    let emit_cx = ExportEmitCtx { m, target, f, abi, plan, syms: ExportWrapperSyms { fn_sym, unit_name, c_name }, sret }
+    let st = export_marshal_params(emit_cx, mut e, sa, pw, mut t_s)?
+    let (_, c_ret_raw): (str, str) = export_c_ret_sig(m, mut e.memo, target, plan.ret, sa, sret, mut st.c_params)?
+    if has_out_ptr { st.c_params.push("ptr %__cont_out") }
+    if abi.caller_site {
+        st.call_args.push("ptr nonnull $blame_sym"); st.call_args.push("i32 -1")
+    }
+    let call_val_s = wasm_resumable_emit_inner_call(m, mut e.memo, target, f, abi, plan, fn_sym, c_sret, "%sret", mut t_s, mut st.call_args, mut st.body)?
+    let ok_conv_s: str = ""
+    wasm_resumable_convert_and_store_ret(m, mut e, target, f, abi, plan, sa, c_ret_raw, has_out_ptr, "%__cont_out", move call_val_s, st.bool_cbs, mut t_s, mut ok_conv_s)?
+    let park_out_ptr: str = if c_sret { "%sret" } else if has_out_ptr { "%__cont_out" } else { "null" }
+
+    let s_entry: Vec<str> = [
+        "%xframe = alloca [$EXPORT_FRAME_WORDS x i64], align 8",
+    ]
+    if t_s.allocas.len() > 0 { s_entry.push(t_s.allocas[2..(t_s.allocas.len() - 1)].clone()) }
+    s_entry.push("%base_ptr = ${rt_tls_addr_call(rt_mode, target, "@__blood_arena_base")}")
+    s_entry.push("%wm_ptr = ${rt_tls_addr_call(rt_mode, target, "@__blood_arena_wm")}")
+    s_entry.push("%base_in = load ptr, ptr %base_ptr, align $pal")
+    s_entry.push("%wm_in = load i64, ptr %wm_ptr, align 8")
+    s_entry.push("%arena_owned = icmp eq ptr %base_in, null")
+    s_entry.push("%owned_arena = select i1 %arena_owned, ptr $owned_sentinel, ptr null")
+    s_entry.push("%tls_p = ${rt_tls_addr_call(rt_mode, target, "@__blood_rt_tls")}")
+    s_entry.push("%cs_p = getelementptr i8, ptr %tls_p, i32 $CONT_TLS_STATE_OFF")
+    s_entry.push("store i64 $CONT_STATE_RUNNING_IR, ptr %cs_p, align 8")
+    s_entry.push("call void @__blood_export_enter(ptr %xframe, ptr %owned_arena, i64 %wm_in)")
+    if st.body.len() > 0 { s_entry.push(st.body[2..(st.body.len() - 1)].clone()) }
+    s_entry.push("%cs_out = load i64, ptr %cs_p, align 8")
+    s_entry.push("%is_parked = icmp eq i64 %cs_out, $CONT_STATE_PARKING_IR")
+    s_entry.push("br i1 %is_parked, label %exit_arena, label %ok_conv")
+
+    let s_ok: Vec<str> = Vec.new()
+    if ok_conv_s.len() > 0 { s_ok.push(ok_conv_s[2..(ok_conv_s.len() - 1)].clone()) }
+    s_ok.push("br label %exit_arena")
+
+    let s_blocks: Vec<(str, Vec<str>)> = [("entry", s_entry), ("ok_conv", s_ok)]
+    wasm_resumable_push_arena_epilogue(mut s_blocks, rt_mode, target, pal, [
+        "br i1 %is_parked, label %ret_park, label %ret_ok",
+    ])
+    s_blocks.push(("ret_park", [
+        "%h = call i32 @__blood_cont_park_finish(ptr $park_out_ptr)",
+        "ret i32 %h",
+    ]))
+    s_blocks.push(("ret_ok", [
+        "store i64 $CONT_STATE_RUNNING_IR, ptr %cs_p, align 8",
+        "ret i32 0",
+    ]))
+    let start_ir: str = ""
+    let start_hdr = "define ccc i32 @${c_name}_start(${c_join(st.c_params)}) ${loop_align(t_s.looped)}\"wasm-export-name\"=\"${c_name}_start\" #0"
+    push_ir_fn(mut start_ir, start_hdr, s_blocks)
+    start_ir.push("\n")
+
+    // ---- 2. `<name>_resume` ----
+    let t_r = Tramp { allocas: "", site_fn: blame_sym.clone(), target, signal_safe: false }
+    fn_frame_charge(mut t_r.frame_bytes, mut t_r.frame_align, EXPORT_FRAME_WORDS * 8u64, 8u64, "resumable export")?
+    let r_args: Vec<str> = Vec.new()
+    wasm_resumable_dummy_call_args(m, mut e.memo, abi, f, blame_sym, mut t_r.allocas, mut r_args)?
+    let r_call_body: str = ""
+    let call_val_r = wasm_resumable_emit_inner_call(m, mut e.memo, target, f, abi, plan, fn_sym, c_sret, "%sret", mut t_r, mut r_args, mut r_call_body)?
+    let ok_conv_r: str = ""
+    wasm_resumable_convert_and_store_ret(m, mut e, target, f, abi, plan, sa, c_ret_raw, has_out_ptr, "%sret", move call_val_r, Vec.new(), mut t_r, mut ok_conv_r)?
+
+    let r_entry: Vec<str> = ["%xframe = alloca [$EXPORT_FRAME_WORDS x i64], align 8"]
+    if t_r.allocas.len() > 0 { r_entry.push(t_r.allocas[2..(t_r.allocas.len() - 1)].clone()) }
+    r_entry.push("%rc = call i32 @__blood_cont_resume_begin(i32 %handle, i64 %reply_val, i32 0)")
+    r_entry.push("%ok_h = icmp eq i32 %rc, 0")
+    r_entry.push("br i1 %ok_h, label %run, label %bad")
+
+    let r_run: Vec<str> = Vec.new()
+    if c_sret || has_out_ptr { r_run.push("%sret = call ptr @__blood_cont_slot_sret(i32 %handle)") }
+    r_run.push("%base_ptr = ${rt_tls_addr_call(rt_mode, target, "@__blood_arena_base")}")
+    r_run.push("%wm_ptr = ${rt_tls_addr_call(rt_mode, target, "@__blood_arena_wm")}")
+    r_run.push("%base_in = load ptr, ptr %base_ptr, align $pal")
+    r_run.push("%wm_in = load i64, ptr %wm_ptr, align 8")
+    r_run.push("%arena_owned = icmp eq ptr %base_in, null")
+    r_run.push("%owned_arena = select i1 %arena_owned, ptr $owned_sentinel, ptr null")
+    r_run.push("call void @__blood_export_enter(ptr %xframe, ptr %owned_arena, i64 %wm_in)")
+    if r_call_body.len() > 0 { r_run.push(r_call_body[2..(r_call_body.len() - 1)].clone()) }
+    r_run.push("%tls_p = ${rt_tls_addr_call(rt_mode, target, "@__blood_rt_tls")}")
+    r_run.push("%cs_p = getelementptr i8, ptr %tls_p, i32 $CONT_TLS_STATE_OFF")
+    r_run.push("%cs_out = load i64, ptr %cs_p, align 8")
+    r_run.push("%is_parked = icmp eq i64 %cs_out, $CONT_STATE_PARKING_IR")
+    r_run.push("br i1 %is_parked, label %exit_arena, label %ok_conv")
+
+    let r_ok: Vec<str> = Vec.new()
+    if ok_conv_r.len() > 0 { r_ok.push(ok_conv_r[2..(ok_conv_r.len() - 1)].clone()) }
+    r_ok.push("br label %exit_arena")
+
+    let r_blocks: Vec<(str, Vec<str>)> = [("entry", r_entry), ("bad", ["ret i32 -1"]), ("run", r_run), ("ok_conv", r_ok)]
+    wasm_resumable_push_arena_epilogue(mut r_blocks, rt_mode, target, pal, [
+        "%re_p = zext i1 %is_parked to i32",
+        "%res = call i32 @__blood_cont_resume_end(i32 %handle, i32 %re_p)",
+        "ret i32 %res",
+    ])
+    let resume_ir: str = ""
+    let resume_hdr = "define ccc i32 @${c_name}_resume(i32 %handle, i64 %reply_val) \"wasm-export-name\"=\"${c_name}_resume\" #0"
+    push_ir_fn(mut resume_ir, resume_hdr, r_blocks)
+    resume_ir.push("\n")
+
+    // ---- 3. `<name>_cancel` ----
+    let t_c = Tramp { allocas: "", site_fn: blame_sym.clone(), target, signal_safe: false }
+    fn_frame_charge(mut t_c.frame_bytes, mut t_c.frame_align, EXPORT_FRAME_WORDS * 8u64, 8u64, "resumable export")?
+    let c_args: Vec<str> = Vec.new()
+    wasm_resumable_dummy_call_args(m, mut e.memo, abi, f, blame_sym, mut t_c.allocas, mut c_args)?
+    let c_call_body: str = ""
+    let _ = wasm_resumable_emit_inner_call(m, mut e.memo, target, f, abi, plan, fn_sym, false, "%rbuf", mut t_c, mut c_args, mut c_call_body)?
+
+    let c_entry: Vec<str> = ["%xframe = alloca [$EXPORT_FRAME_WORDS x i64], align 8"]
+    if t_c.allocas.len() > 0 { c_entry.push(t_c.allocas[2..(t_c.allocas.len() - 1)].clone()) }
+    c_entry.push("%rc = call i32 @__blood_cont_resume_begin(i32 %handle, i64 0, i32 1)")
+    c_entry.push("%ok_h = icmp eq i32 %rc, 0")
+    c_entry.push("br i1 %ok_h, label %run, label %bad")
+
+    let c_run: Vec<str> = [
+        "%base_ptr = ${rt_tls_addr_call(rt_mode, target, "@__blood_arena_base")}",
+        "%wm_ptr = ${rt_tls_addr_call(rt_mode, target, "@__blood_arena_wm")}",
+        "%base_in = load ptr, ptr %base_ptr, align $pal",
+        "%wm_in = load i64, ptr %wm_ptr, align 8",
+        "%arena_owned = icmp eq ptr %base_in, null",
+        "%owned_arena = select i1 %arena_owned, ptr $owned_sentinel, ptr null",
+        "call void @__blood_export_enter(ptr %xframe, ptr %owned_arena, i64 %wm_in)",
+    ]
+    if c_call_body.len() > 0 { c_run.push(c_call_body[2..(c_call_body.len() - 1)].clone()) }
+    c_run.push("br label %exit_arena")
+
+    let c_blocks: Vec<(str, Vec<str>)> = [("entry", c_entry), ("bad", ["ret i32 -1"]), ("run", c_run)]
+    wasm_resumable_push_arena_epilogue(mut c_blocks, rt_mode, target, pal, [
+        "%_end = call i32 @__blood_cont_resume_end(i32 %handle, i32 0)",
+        "ret i32 0",
+    ])
+    let cancel_ir: str = ""
+    let cancel_hdr = "define ccc i32 @${c_name}_cancel(i32 %handle) \"wasm-export-name\"=\"${c_name}_cancel\" #0"
+    push_ir_fn(mut cancel_ir, cancel_hdr, c_blocks)
+    cancel_ir.push("\n")
+
+    record_export_sym(mut e.memo, "${c_name}_start", "${unit_name}:${fn_sym}")
+    record_export_sym(mut e.memo, "${c_name}_resume", "${unit_name}:${fn_sym}")
+    record_export_sym(mut e.memo, "${c_name}_cancel", "${unit_name}:${fn_sym}")
+    WasmResumableExportIr { start_ir, resume_ir, cancel_ir }
+}

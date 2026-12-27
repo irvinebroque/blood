@@ -107,6 +107,8 @@ priv fn freestanding_rt_ir(rt: RtInput, target: LlvmTarget, pages: FreestandingP
     push_freestanding_traps_and_fail(mut out, link, RtTrapOptions { unchecked: rt.unchecked_bounds, library: false, ignore_site: false })
     let arena_release = emit_rt_arena_release_decl(mut out, rt)
     push_freestanding_cell_and_arena(mut out, target, link, rt.mode, frame, arena_release)
+    push_freestanding_cont_runtime(mut out, target, link, host_exports)
+    push_freestanding_wasm_reset(mut out, target, link, frame, host_exports)
     push_freestanding_unwind_and_jobs(mut out, link)
     let suffix = target_cpu_attr_suffix(rt.target_attrs)
     out.push("\nattributes #0 = { nounwind \"no-builtins\" \"frame-pointer\"=\"non-leaf\" \"less-precise-fpmad\"=\"false\" \"no-infs-fp-math\"=\"false\" \"no-nans-fp-math\"=\"false\" \"unsafe-fp-math\"=\"false\"${suffix} }\nattributes #1 = { cold noreturn nounwind \"no-builtins\" }\n")
@@ -166,7 +168,7 @@ priv fn push_freestanding_globals(mut out: str, target: LlvmTarget, mode: RtMode
     push_freestanding_alloc_globals(mut out, pages, rt_tls_model(mode, target))
     out.push("@__blood_last_trap = ${link}global { i32, i32, ptr, i32 } zeroinitializer, align 4\n")
     if host_exports is FreestandingHostExports.Anchored {
-        out.push("@llvm.used = appending global [3 x ptr] [ptr @blood_alloc, ptr @blood_free, ptr @__blood_last_trap_ptr], section \"llvm.metadata\"\n\n")
+        out.push("@llvm.used = appending global [4 x ptr] [ptr @blood_alloc, ptr @blood_free, ptr @__blood_last_trap_ptr, ptr @__blood_wasm_reset], section \"llvm.metadata\"\n\n")
     } else {
         out.push("\n")
     }
@@ -799,6 +801,673 @@ priv fn push_freestanding_cell_and_arena(mut out: str, target: LlvmTarget, link:
         out.push("define ${link}void @__blood_export_enter(ptr %f, ptr %owned, i64 %wm) #0 {\nentry:\n  ret void\n}\n")
         out.push("define ${link}void @__blood_export_leave(ptr %f) #0 {\nentry:\n  ret void\n}\n")
     }
+}
+
+/// Slim single-threaded freestanding Wasm32 stackless continuation runtime:
+/// - `@blood_rt_cont_scratch_reserve` (matching `std.rt.cont_scratch_reserve_c`'s 8x`u64`
+///   `ContScratch` ABI with 32-bit range-checked `@__blood_wasm_alloc` growth),
+/// - Opaque, positive `i32`, generation-checked single-use handle table (`%ContSlot`),
+/// - Per-invocation budget (`steps_left`, `heap_deadline`, `copy_deadline`), `TLS_MASK_DEPTH`,
+///   and host `sret` preservation across park/resume/cancel,
+/// - Host hooks `@__blood_cont_park`, `@__blood_cont_last_effect`, `@__blood_cont_live_count`.
+///
+/// None of these functions are pinned in `rt.ll`'s unconditional `@llvm.used`: `--gc-sections`
+/// drops them completely from non-suspending modules, while resumable `@export` wrappers anchor
+/// them on demand.
+priv fn push_freestanding_cont_runtime(mut out: str, target: LlvmTarget, link: str, host_exports: FreestandingHostExports) {
+    let weak_link: str = if link == "" { "weak " } else { "weak ${link}" }
+    let (h_link, park_exp, eff_exp, live_exp): (str, str, str, str) = match host_exports {
+        FreestandingHostExports.Omitted => (link.clone(), "", "", "")
+        FreestandingHostExports.OnDemand | FreestandingHostExports.Anchored => (
+            "",
+            freestanding_export_attr(target, "__blood_cont_park"),
+            freestanding_export_attr(target, "__blood_cont_last_effect"),
+            freestanding_export_attr(target, "__blood_cont_live_count"),
+        )
+    }
+    // 64-byte naturally aligned slot:
+    // 0:gen, 1:state(0=free,1=suspended,2=running), 2:frame_buf, 3:frame_len,
+    // 4:park_tag, 5:pad, 6:steps_left, 7:heap_deadline, 8:copy_deadline,
+    // 9:fail_copy, 10:sret_out, 11:mask_depth
+    out.push("%ContSlot = type { i32, i32, ptr, i32, i32, i32, i64, i64, i64, ptr, ptr, i64 }\n")
+    out.push("@__blood_cont_slots = private global ptr null, align 4\n")
+    out.push("@__blood_cont_cap = private global i32 0, align 4\n")
+    out.push("@__blood_cont_next_gen = private global i32 1, align 4\n")
+    out.push("@__blood_cont_resume_val = private global i64 0, align 8\n")
+    out.push("@__blood_cont_park_tag = private global i32 0, align 4\n")
+    out.push("@__blood_cont_cancel_flag = private global i32 0, align 4\n")
+    out.push("@__blood_cont_active_scratch = private global [8 x i64] zeroinitializer, align 8\n")
+    out.push("@__blood_cont_inline_buf = private global [4096 x i8] zeroinitializer, align 16\n\n")
+
+    push_ir_fn(mut out, "define ${weak_link}i64 @blood_rt_cont_scratch_reserve(i64 %scratch_ptr, i64 %bytes, i64 %align, i64 %state_id) cold noinline #0", [
+        ("entry", [
+            "%sp_z = icmp eq i64 %scratch_ptr, 0",
+            "%sp_al = and i64 %scratch_ptr, 7",
+            "%sp_mis = icmp ne i64 %sp_al, 0",
+            "%sp_hi = icmp ugt i64 %scratch_ptr, 4294967295",
+            "%b_lo = icmp ult i64 %bytes, 4",
+            "%b_hi = icmp ugt i64 %bytes, 2147483616",
+            "%a_lo = icmp ult i64 %align, 2",
+            "%a_hi = icmp ugt i64 %align, 16",
+            "%am1 = sub i64 %align, 1",
+            "%a_np2 = and i64 %align, %am1",
+            "%a_bad = icmp ne i64 %a_np2, 0",
+            "%b_al = and i64 %bytes, %am1",
+            "%b_mis = icmp ne i64 %b_al, 0",
+            "%s_lo = icmp eq i64 %state_id, 0",
+            "%s_hi = icmp ugt i64 %state_id, 65535",
+            "%e0 = or i1 %sp_z, %sp_mis",
+            "%e1 = or i1 %e0, %sp_hi",
+            "%e2 = or i1 %e1, %b_lo",
+            "%e3 = or i1 %e2, %b_hi",
+            "%e4 = or i1 %e3, %a_lo",
+            "%e5 = or i1 %e4, %a_hi",
+            "%e6 = or i1 %e5, %a_bad",
+            "%e7 = or i1 %e6, %b_mis",
+            "%e8 = or i1 %e7, %s_lo",
+            "%bad = or i1 %e8, %s_hi",
+            "br i1 %bad, label %trap_req, label %load_sc",
+        ]),
+        ("load_sc", [
+            "%sp32 = trunc i64 %scratch_ptr to i32",
+            "%sp = inttoptr i32 %sp32 to ptr",
+            "%p_base = getelementptr inbounds [8 x i64], ptr %sp, i32 0, i32 0",
+            "%p_lim = getelementptr inbounds [8 x i64], ptr %sp, i32 0, i32 1",
+            "%p_cur = getelementptr inbounds [8 x i64], ptr %sp, i32 0, i32 2",
+            "%p_ish = getelementptr inbounds [8 x i64], ptr %sp, i32 0, i32 3",
+            "%p_raw = getelementptr inbounds [8 x i64], ptr %sp, i32 0, i32 4",
+            "%p_mal = getelementptr inbounds [8 x i64], ptr %sp, i32 0, i32 7",
+            "%base = load i64, ptr %p_base, align 8",
+            "%lim = load i64, ptr %p_lim, align 8",
+            "%cur = load i64, ptr %p_cur, align 8",
+            "%ish = load i64, ptr %p_ish, align 8",
+            "%hraw = load i64, ptr %p_raw, align 8",
+            "%mal = load i64, ptr %p_mal, align 8",
+            "%bad_inv = icmp ult i64 %cur, %lim",
+            "%bad_inv2 = icmp ugt i64 %cur, %base",
+            "%inv_fail = or i1 %bad_inv, %bad_inv2",
+            "br i1 %inv_fail, label %trap_req, label %chk_fast",
+        ]),
+        ("chk_fast", [
+            "%old_used = sub i64 %base, %cur",
+            "%mask = sub i64 0, %align",
+            "%avail = sub i64 %cur, %lim",
+            "%has_b = icmp ule i64 %bytes, %avail",
+            "br i1 %has_b, label %try_fast, label %grow",
+        ]),
+        ("try_fast", [
+            "%sub_c = sub i64 %cur, %bytes",
+            "%cand = and i64 %sub_c, %mask",
+            "%fits = icmp uge i64 %cand, %lim",
+            "br i1 %fits, label %fast_commit, label %grow",
+        ]),
+        ("fast_commit", [
+            "%mal_gt = icmp ugt i64 %align, %mal",
+            "%nmal = select i1 %mal_gt, i64 %align, i64 %mal",
+            "store i64 %cand, ptr %p_cur, align 8",
+            "store i64 %nmal, ptr %p_mal, align 8",
+            "%nused = sub i64 %base, %cand",
+            "%delta = sub i64 %nused, %old_used",
+            "%pad = sub i64 %delta, %bytes",
+            "br label %write_hdr",
+        ]),
+        ("grow", [
+            "%m0 = add i64 %old_used, %bytes",
+            "%m1 = add i64 %m0, %am1",
+            "%m2 = add i64 %m1, 15",
+            "%min_cap = and i64 %m2, -16",
+            "%old_cap = sub i64 %base, %lim",
+            "%lt_4k = icmp ult i64 %old_cap, 4096",
+            "%seed = select i1 %lt_4k, i64 4096, i64 %old_cap",
+            "br label %grow_loop",
+        ]),
+        ("grow_loop", [
+            "%gcap = phi i64 [ %seed, %grow ], [ %gcap2, %grow_step ]",
+            "%g_ok = icmp uge i64 %gcap, %min_cap",
+            "br i1 %g_ok, label %grow_alloc, label %grow_step",
+        ]),
+        ("grow_step", [
+            "%gcap2 = shl i64 %gcap, 1",
+            "%g_ov = icmp ule i64 %gcap2, %gcap",
+            "%g_hi = icmp ugt i64 %gcap2, 1073741824",
+            "%g_bad = or i1 %g_ov, %g_hi",
+            "br i1 %g_bad, label %trap_oom, label %grow_loop",
+        ]),
+        ("grow_alloc", [
+            "%ab_hi = icmp ugt i64 %gcap, 2147483632",
+            "br i1 %ab_hi, label %trap_oom, label %do_alloc",
+        ]),
+        ("do_alloc", [
+            "%g32 = trunc i64 %gcap to i32",
+            "%np = call ptr @__blood_wasm_alloc(i32 %g32, i32 16)",
+            "%is_null = icmp eq ptr %np, null",
+            "br i1 %is_null, label %trap_oom, label %grow_copy",
+        ]),
+        ("grow_copy", [
+            "%np32 = ptrtoint ptr %np to i32",
+            "%nbuf = zext i32 %np32 to i64",
+            "%nbase = add i64 %nbuf, %gcap",
+            "%ntop = sub i64 %nbase, %old_used",
+            "%has_old = icmp ne i64 %old_used, 0",
+            "br i1 %has_old, label %do_copy, label %grow_free_old",
+        ]),
+        ("do_copy", [
+            "%ntop32 = trunc i64 %ntop to i32",
+            "%dst_p = inttoptr i32 %ntop32 to ptr",
+            "%cur32 = trunc i64 %cur to i32",
+            "%src_p = inttoptr i32 %cur32 to ptr",
+            "%u32 = trunc i64 %old_used to i32",
+            "call void @llvm.memcpy.p0.p0.i32(ptr nonnull %dst_p, ptr nonnull %src_p, i32 %u32, i1 false)",
+            "br label %grow_free_old",
+        ]),
+        ("grow_free_old", [
+            "%was_h = icmp ne i64 %ish, 0",
+            "%has_r = icmp ne i64 %hraw, 0",
+            "%do_f = and i1 %was_h, %has_r",
+            "br i1 %do_f, label %free_old, label %grow_commit",
+        ]),
+        ("free_old", [
+            "%hr32 = trunc i64 %hraw to i32",
+            "%hrp = inttoptr i32 %hr32 to ptr",
+            "call void @__blood_wasm_free(ptr %hrp)",
+            "br label %grow_commit",
+        ]),
+        ("grow_commit", [
+            "%nc0 = sub i64 %ntop, %bytes",
+            "%ncur = and i64 %nc0, %mask",
+            "%g_mal_gt = icmp ugt i64 %align, %mal",
+            "%g_nmal = select i1 %g_mal_gt, i64 %align, i64 %mal",
+            "store i64 %nbase, ptr %p_base, align 8",
+            "store i64 %nbuf, ptr %p_lim, align 8",
+            "store i64 %ncur, ptr %p_cur, align 8",
+            "store i64 1, ptr %p_ish, align 8",
+            "store i64 %nbuf, ptr %p_raw, align 8",
+            "store i64 %g_nmal, ptr %p_mal, align 8",
+            "%g_nused = sub i64 %nbase, %ncur",
+            "%g_delta = sub i64 %g_nused, %old_used",
+            "%g_pad = sub i64 %g_delta, %bytes",
+            "br label %write_hdr",
+        ]),
+        ("write_hdr", [
+            "%fr = phi i64 [ %cand, %fast_commit ], [ %ncur, %grow_commit ]",
+            "%ipad = phi i64 [ %pad, %fast_commit ], [ %g_pad, %grow_commit ]",
+            "%pad_hi = icmp ugt i64 %ipad, 65535",
+            "br i1 %pad_hi, label %trap_req, label %store_hdr",
+        ]),
+        ("store_hdr", [
+            "%fr32 = trunc i64 %fr to i32",
+            "%frp = inttoptr i32 %fr32 to ptr",
+            "%sid16 = trunc i64 %state_id to i16",
+            "%pad16 = trunc i64 %ipad to i16",
+            "store i16 %sid16, ptr %frp, align 2",
+            "%padp = getelementptr inbounds i8, ptr %frp, i32 2",
+            "store i16 %pad16, ptr %padp, align 2",
+            "ret i64 %fr",
+        ]),
+        ("trap_req", [
+            "call void @__blood_trap_requires_violation(ptr @.rt_site) #1",
+            "unreachable",
+        ]),
+        ("trap_oom", [
+            "call void @__blood_trap_arena_out_of_memory(ptr @.rt_site) #1",
+            "unreachable",
+        ]),
+    ])
+
+    push_ir_fn(mut out, "define ${h_link}void @__blood_cont_park(i32 %tag) ${park_exp}#0", [
+        ("entry", [
+            "%b32 = ptrtoint ptr @__blood_cont_inline_buf to i32",
+            "%b64 = zext i32 %b32 to i64",
+            "%end64 = add nuw i64 %b64, 4096",
+            "%s0 = getelementptr inbounds [8 x i64], ptr @__blood_cont_active_scratch, i32 0, i32 0",
+            "%s1 = getelementptr inbounds [8 x i64], ptr @__blood_cont_active_scratch, i32 0, i32 1",
+            "%s2 = getelementptr inbounds [8 x i64], ptr @__blood_cont_active_scratch, i32 0, i32 2",
+            "%s3 = getelementptr inbounds [8 x i64], ptr @__blood_cont_active_scratch, i32 0, i32 3",
+            "%s4 = getelementptr inbounds [8 x i64], ptr @__blood_cont_active_scratch, i32 0, i32 4",
+            "%s5 = getelementptr inbounds [8 x i64], ptr @__blood_cont_active_scratch, i32 0, i32 5",
+            "%s6 = getelementptr inbounds [8 x i64], ptr @__blood_cont_active_scratch, i32 0, i32 6",
+            "%s7 = getelementptr inbounds [8 x i64], ptr @__blood_cont_active_scratch, i32 0, i32 7",
+            "store i64 %end64, ptr %s0, align 8",
+            "store i64 %b64, ptr %s1, align 8",
+            "store i64 %end64, ptr %s2, align 8",
+            "store i64 0, ptr %s3, align 8",
+            "store i64 0, ptr %s4, align 8",
+            "store i64 %b64, ptr %s5, align 8",
+            "store i64 4096, ptr %s6, align 8",
+            "store i64 2, ptr %s7, align 8",
+            "%sc32 = ptrtoint ptr @__blood_cont_active_scratch to i32",
+            "%sc64 = zext i32 %sc32 to i64",
+            "%tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)",
+            "%ep = getelementptr inbounds i8, ptr %tp, i32 336",
+            "%stp = getelementptr inbounds i8, ptr %tp, i32 288",
+            "store i64 %sc64, ptr %ep, align 8",
+            "store i64 -2, ptr %stp, align 8",
+            "store i32 %tag, ptr @__blood_cont_park_tag, align 4",
+            "ret void",
+        ]),
+    ])
+
+    push_ir_fn(mut out, "define ${h_link}i32 @__blood_cont_last_effect() ${eff_exp}#0", [
+        ("entry", ["%t = load i32, ptr @__blood_cont_park_tag, align 4", "ret i32 %t"]),
+    ])
+
+    push_ir_fn(mut out, "define ${h_link}i32 @__blood_cont_live_count() ${live_exp}#0", [
+        ("entry", [
+            "%slots = load ptr, ptr @__blood_cont_slots, align 4",
+            "%cap = load i32, ptr @__blood_cont_cap, align 4",
+            "%empty = icmp eq i32 %cap, 0",
+            "br i1 %empty, label %done, label %loop",
+        ]),
+        ("loop", [
+            "%i = phi i32 [ 0, %entry ], [ %ni, %step ]",
+            "%cnt = phi i32 [ 0, %entry ], [ %ncnt, %step ]",
+            "%sp = getelementptr inbounds %ContSlot, ptr %slots, i32 %i, i32 1",
+            "%st = load i32, ptr %sp, align 4",
+            "%live = icmp ne i32 %st, 0",
+            "%inc = zext i1 %live to i32",
+            "%ncnt = add i32 %cnt, %inc",
+            "br label %step",
+        ]),
+        ("step", [
+            "%ni = add i32 %i, 1",
+            "%more = icmp ult i32 %ni, %cap",
+            "br i1 %more, label %loop, label %done",
+        ]),
+        ("done", [
+            "%res = phi i32 [ 0, %entry ], [ %ncnt, %step ]",
+            "ret i32 %res",
+        ]),
+    ])
+
+    push_ir_fn(mut out, "define ${link}i64 @__blood_cont_take_resume_val() #0", [
+        ("entry", ["%v = load i64, ptr @__blood_cont_resume_val, align 8", "ret i64 %v"]),
+    ])
+
+    push_ir_fn(mut out, "define ${link}i1 @__blood_cont_is_cancelling() #0", [
+        ("entry", ["%f = load i32, ptr @__blood_cont_cancel_flag, align 4", "%b = icmp ne i32 %f, 0", "ret i1 %b"]),
+    ])
+
+    push_ir_fn(mut out, "define ${link}i32 @__blood_cont_park_finish(ptr %sret_out) noinline #0", [
+        ("entry", [
+            "%tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)",
+            "%stp = getelementptr inbounds i8, ptr %tp, i32 288",
+            "%ep = getelementptr inbounds i8, ptr %tp, i32 336",
+            "store i64 0, ptr %stp, align 8",
+            "store i64 0, ptr %ep, align 8",
+            "%p_base = getelementptr inbounds [8 x i64], ptr @__blood_cont_active_scratch, i32 0, i32 0",
+            "%p_cur = getelementptr inbounds [8 x i64], ptr @__blood_cont_active_scratch, i32 0, i32 2",
+            "%p_ish = getelementptr inbounds [8 x i64], ptr @__blood_cont_active_scratch, i32 0, i32 3",
+            "%p_raw = getelementptr inbounds [8 x i64], ptr @__blood_cont_active_scratch, i32 0, i32 4",
+            "%base = load i64, ptr %p_base, align 8",
+            "%cur = load i64, ptr %p_cur, align 8",
+            "%ish = load i64, ptr %p_ish, align 8",
+            "%hraw = load i64, ptr %p_raw, align 8",
+            "%used = sub i64 %base, %cur",
+            "%used_bad = icmp ugt i64 %used, 2147483632",
+            "br i1 %used_bad, label %oom_free_sc, label %alloc_fr",
+        ]),
+        ("alloc_fr", [
+            "%used32 = trunc i64 %used to i32",
+            "%asz = call i32 @llvm.umax.i32(i32 %used32, i32 16)",
+            "%fbuf = call ptr @__blood_wasm_alloc(i32 %asz, i32 16)",
+            "%fnull = icmp eq ptr %fbuf, null",
+            "br i1 %fnull, label %oom_free_sc, label %copy_fr",
+        ]),
+        ("copy_fr", [
+            "%has_u = icmp ne i32 %used32, 0",
+            "br i1 %has_u, label %do_copy_fr, label %free_sc",
+        ]),
+        ("do_copy_fr", [
+            "%cur32 = trunc i64 %cur to i32",
+            "%src = inttoptr i32 %cur32 to ptr",
+            "call void @llvm.memcpy.p0.p0.i32(ptr nonnull align 16 %fbuf, ptr nonnull %src, i32 %used32, i1 false)",
+            "br label %free_sc",
+        ]),
+        ("free_sc", [
+            "%was_h = icmp ne i64 %ish, 0",
+            "%has_r = icmp ne i64 %hraw, 0",
+            "%do_f = and i1 %was_h, %has_r",
+            "br i1 %do_f, label %do_free_sc, label %find_slot",
+        ]),
+        ("do_free_sc", [
+            "%hr32 = trunc i64 %hraw to i32",
+            "%hrp = inttoptr i32 %hr32 to ptr",
+            "call void @__blood_wasm_free(ptr %hrp)",
+            "br label %find_slot",
+        ]),
+        ("find_slot", [
+            "%slots0 = load ptr, ptr @__blood_cont_slots, align 4",
+            "%cap0 = load i32, ptr @__blood_cont_cap, align 4",
+            "%no_tbl = icmp eq i32 %cap0, 0",
+            "br i1 %no_tbl, label %grow_tbl, label %scan_slot",
+        ]),
+        ("scan_slot", [
+            "%si = phi i32 [ 0, %find_slot ], [ %sni, %scan_next ]",
+            "%ssp = getelementptr inbounds %ContSlot, ptr %slots0, i32 %si, i32 1",
+            "%sst = load i32, ptr %ssp, align 4",
+            "%is_free = icmp eq i32 %sst, 0",
+            "br i1 %is_free, label %fill_slot, label %scan_next",
+        ]),
+        ("scan_next", [
+            "%sni = add i32 %si, 1",
+            "%smore = icmp ult i32 %sni, %cap0",
+            "br i1 %smore, label %scan_slot, label %grow_tbl",
+        ]),
+        ("grow_tbl", [
+            "%dbl = shl i32 %cap0, 1",
+            "%ncap = select i1 %no_tbl, i32 16, i32 %dbl",
+            "%too_many = icmp ugt i32 %ncap, 4096",
+            "br i1 %too_many, label %oom_free_fr, label %alloc_tbl",
+        ]),
+        ("alloc_tbl", [
+            "%tbytes = shl i32 %ncap, 6",
+            "%ntbl = call ptr @__blood_wasm_alloc(i32 %tbytes, i32 16)",
+            "%tnull = icmp eq ptr %ntbl, null",
+            "br i1 %tnull, label %oom_free_fr, label %init_tbl",
+        ]),
+        ("init_tbl", [
+            "call void @llvm.memset.p0.i32(ptr nonnull align 16 %ntbl, i8 0, i32 %tbytes, i1 false)",
+            "%had_old = icmp ne i32 %cap0, 0",
+            "br i1 %had_old, label %copy_tbl, label %commit_tbl",
+        ]),
+        ("copy_tbl", [
+            "%obytes = shl i32 %cap0, 6",
+            "call void @llvm.memcpy.p0.p0.i32(ptr nonnull align 16 %ntbl, ptr nonnull align 16 %slots0, i32 %obytes, i1 false)",
+            "call void @__blood_wasm_free(ptr %slots0)",
+            "br label %commit_tbl",
+        ]),
+        ("commit_tbl", [
+            "store ptr %ntbl, ptr @__blood_cont_slots, align 4",
+            "store i32 %ncap, ptr @__blood_cont_cap, align 4",
+            "br label %fill_slot",
+        ]),
+        ("fill_slot", [
+            "%tbl = phi ptr [ %slots0, %scan_slot ], [ %ntbl, %commit_tbl ]",
+            "%idx = phi i32 [ %si, %scan_slot ], [ %cap0, %commit_tbl ]",
+            "%gen = load i32, ptr @__blood_cont_next_gen, align 4",
+            "%wrap = icmp uge i32 %gen, 32767",
+            "%gen_p1 = add i32 %gen, 1",
+            "%ngen = select i1 %wrap, i32 1, i32 %gen_p1",
+            "store i32 %ngen, ptr @__blood_cont_next_gen, align 4",
+            "%slot = getelementptr inbounds %ContSlot, ptr %tbl, i32 %idx",
+            "%f0 = getelementptr inbounds %ContSlot, ptr %slot, i32 0, i32 0",
+            "%f1 = getelementptr inbounds %ContSlot, ptr %slot, i32 0, i32 1",
+            "%f2 = getelementptr inbounds %ContSlot, ptr %slot, i32 0, i32 2",
+            "%f3 = getelementptr inbounds %ContSlot, ptr %slot, i32 0, i32 3",
+            "%f4 = getelementptr inbounds %ContSlot, ptr %slot, i32 0, i32 4",
+            "%f6 = getelementptr inbounds %ContSlot, ptr %slot, i32 0, i32 6",
+            "%f7 = getelementptr inbounds %ContSlot, ptr %slot, i32 0, i32 7",
+            "%f8 = getelementptr inbounds %ContSlot, ptr %slot, i32 0, i32 8",
+            "%f9 = getelementptr inbounds %ContSlot, ptr %slot, i32 0, i32 9",
+            "%f10 = getelementptr inbounds %ContSlot, ptr %slot, i32 0, i32 10",
+            "%f11 = getelementptr inbounds %ContSlot, ptr %slot, i32 0, i32 11",
+            "%ptag = load i32, ptr @__blood_cont_park_tag, align 4",
+            "%sl_p = call ptr @llvm.threadlocal.address.p0(ptr @$STEPS_LEFT_GLOBAL)",
+            "%hd_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_deadline)",
+            "%cd_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_copy_deadline)",
+            "%md_p = getelementptr inbounds i8, ptr %tp, i32 280",
+            "%sl_v = load i64, ptr %sl_p, align 8",
+            "%hd_v = load i64, ptr %hd_p, align 8",
+            "%cd_v = load i64, ptr %cd_p, align 8",
+            "%md_v = load i64, ptr %md_p, align 8",
+            "store i32 %gen, ptr %f0, align 4",
+            "store i32 1, ptr %f1, align 4",
+            "store ptr %fbuf, ptr %f2, align 4",
+            "store i32 %used32, ptr %f3, align 4",
+            "store i32 %ptag, ptr %f4, align 4",
+            "store i64 %sl_v, ptr %f6, align 8",
+            "store i64 %hd_v, ptr %f7, align 8",
+            "store i64 %cd_v, ptr %f8, align 8",
+            "store ptr null, ptr %f9, align 4",
+            "store ptr %sret_out, ptr %f10, align 4",
+            "store i64 %md_v, ptr %f11, align 8",
+            // Reset live invocation context to clean defaults for the next request
+            "store i64 -1, ptr %sl_p, align 8",
+            "store i64 -1, ptr %hd_p, align 8",
+            "store i64 -1, ptr %cd_p, align 8",
+            "store i64 0, ptr %md_p, align 8",
+            "%gsh = shl i32 %gen, 16",
+            "%id1 = add i32 %idx, 1",
+            "%handle = or i32 %gsh, %id1",
+            "ret i32 %handle",
+        ]),
+        ("oom_free_fr", [
+            "call void @__blood_wasm_free(ptr %fbuf)",
+            "ret i32 -2",
+        ]),
+        ("oom_free_sc", [
+            "%owh = icmp ne i64 %ish, 0",
+            "%ohr = icmp ne i64 %hraw, 0",
+            "%odf = and i1 %owh, %ohr",
+            "br i1 %odf, label %oom_do_free, label %oom_ret",
+        ]),
+        ("oom_do_free", [
+            "%ohr32 = trunc i64 %hraw to i32",
+            "%ohrp = inttoptr i32 %ohr32 to ptr",
+            "call void @__blood_wasm_free(ptr %ohrp)",
+            "br label %oom_ret",
+        ]),
+        ("oom_ret", ["ret i32 -2"]),
+    ])
+
+    push_ir_fn(mut out, "define ${link}i32 @__blood_cont_resume_begin(i32 %handle, i64 %reply_val, i32 %cancel) noinline #0", [
+        ("entry", [
+            "%pos = icmp sgt i32 %handle, 0",
+            "br i1 %pos, label %decode, label %bad",
+        ]),
+        ("decode", [
+            "%low = and i32 %handle, 65535",
+            "%nz = icmp ne i32 %low, 0",
+            "%idx = sub i32 %low, 1",
+            "%cap = load i32, ptr @__blood_cont_cap, align 4",
+            "%in_b = icmp ult i32 %idx, %cap",
+            "%ok0 = and i1 %nz, %in_b",
+            "br i1 %ok0, label %chk_slot, label %bad",
+        ]),
+        ("chk_slot", [
+            "%gen = lshr i32 %handle, 16",
+            "%tbl = load ptr, ptr @__blood_cont_slots, align 4",
+            "%slot = getelementptr inbounds %ContSlot, ptr %tbl, i32 %idx",
+            "%f0 = getelementptr inbounds %ContSlot, ptr %slot, i32 0, i32 0",
+            "%f1 = getelementptr inbounds %ContSlot, ptr %slot, i32 0, i32 1",
+            "%sgen = load i32, ptr %f0, align 4",
+            "%sst = load i32, ptr %f1, align 4",
+            "%ok_g = icmp eq i32 %sgen, %gen",
+            "%ok_s = icmp eq i32 %sst, 1",
+            "%ok1 = and i1 %ok_g, %ok_s",
+            "br i1 %ok1, label %activate, label %bad",
+        ]),
+        ("activate", [
+            "store i32 2, ptr %f1, align 4",
+            "store i64 %reply_val, ptr @__blood_cont_resume_val, align 8",
+            "store i32 %cancel, ptr @__blood_cont_cancel_flag, align 4",
+            "%f2 = getelementptr inbounds %ContSlot, ptr %slot, i32 0, i32 2",
+            "%f6 = getelementptr inbounds %ContSlot, ptr %slot, i32 0, i32 6",
+            "%f7 = getelementptr inbounds %ContSlot, ptr %slot, i32 0, i32 7",
+            "%f8 = getelementptr inbounds %ContSlot, ptr %slot, i32 0, i32 8",
+            "%f11 = getelementptr inbounds %ContSlot, ptr %slot, i32 0, i32 11",
+            "%fbuf = load ptr, ptr %f2, align 4",
+            "%sl_v = load i64, ptr %f6, align 8",
+            "%hd_v = load i64, ptr %f7, align 8",
+            "%cd_v = load i64, ptr %f8, align 8",
+            "%md_v = load i64, ptr %f11, align 8",
+            "%sl_p = call ptr @llvm.threadlocal.address.p0(ptr @$STEPS_LEFT_GLOBAL)",
+            "%hd_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_deadline)",
+            "%cd_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_copy_deadline)",
+            "%tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)",
+            "%md_p = getelementptr inbounds i8, ptr %tp, i32 280",
+            "%stp = getelementptr inbounds i8, ptr %tp, i32 288",
+            "%ep = getelementptr inbounds i8, ptr %tp, i32 336",
+            "store i64 %sl_v, ptr %sl_p, align 8",
+            "store i64 %hd_v, ptr %hd_p, align 8",
+            "store i64 %cd_v, ptr %cd_p, align 8",
+            "store i64 %md_v, ptr %md_p, align 8",
+            "%fb32 = ptrtoint ptr %fbuf to i32",
+            "%fb64 = zext i32 %fb32 to i64",
+            "store i64 %fb64, ptr %ep, align 8",
+            "store i64 1, ptr %stp, align 8",
+            "ret i32 0",
+        ]),
+        ("bad", ["ret i32 -1"]),
+    ])
+
+    push_ir_fn(mut out, "define ${link}ptr @__blood_cont_slot_sret(i32 %handle) #0", [
+        ("entry", [
+            "%low = and i32 %handle, 65535",
+            "%idx = sub i32 %low, 1",
+            "%tbl = load ptr, ptr @__blood_cont_slots, align 4",
+            "%f10 = getelementptr inbounds %ContSlot, ptr %tbl, i32 %idx, i32 10",
+            "%p = load ptr, ptr %f10, align 4",
+            "ret ptr %p",
+        ]),
+    ])
+
+    push_ir_fn(mut out, "define ${link}i32 @__blood_cont_resume_end(i32 %handle, i32 %re_parked) noinline #0", [
+        ("entry", [
+            "%low = and i32 %handle, 65535",
+            "%idx = sub i32 %low, 1",
+            "%tbl = load ptr, ptr @__blood_cont_slots, align 4",
+            "%slot = getelementptr inbounds %ContSlot, ptr %tbl, i32 %idx",
+            "%f0 = getelementptr inbounds %ContSlot, ptr %slot, i32 0, i32 0",
+            "%f1 = getelementptr inbounds %ContSlot, ptr %slot, i32 0, i32 1",
+            "%f2 = getelementptr inbounds %ContSlot, ptr %slot, i32 0, i32 2",
+            "%f3 = getelementptr inbounds %ContSlot, ptr %slot, i32 0, i32 3",
+            "%f10 = getelementptr inbounds %ContSlot, ptr %slot, i32 0, i32 10",
+            "%fbuf = load ptr, ptr %f2, align 4",
+            "%sret_out = load ptr, ptr %f10, align 4",
+            "store i32 0, ptr %f0, align 4",
+            "store i32 0, ptr %f1, align 4",
+            "store ptr null, ptr %f2, align 4",
+            "store i32 0, ptr %f3, align 4",
+            "store ptr null, ptr %f10, align 4",
+            "store i32 0, ptr @__blood_cont_cancel_flag, align 4",
+            "%has_fb = icmp ne ptr %fbuf, null",
+            "br i1 %has_fb, label %free_fb, label %after_free",
+        ]),
+        ("free_fb", [
+            "call void @__blood_wasm_free(ptr %fbuf)",
+            "br label %after_free",
+        ]),
+        ("after_free", [
+            "%is_rp = icmp ne i32 %re_parked, 0",
+            "br i1 %is_rp, label %do_repark, label %done",
+        ]),
+        ("do_repark", [
+            "%nh = tail call i32 @__blood_cont_park_finish(ptr %sret_out)",
+            "ret i32 %nh",
+        ]),
+        ("done", [
+            "%tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)",
+            "%md_p = getelementptr inbounds i8, ptr %tp, i32 280",
+            "%stp = getelementptr inbounds i8, ptr %tp, i32 288",
+            "%ep = getelementptr inbounds i8, ptr %tp, i32 336",
+            "store i64 0, ptr %md_p, align 8",
+            "store i64 0, ptr %stp, align 8",
+            "store i64 0, ptr %ep, align 8",
+            "%sl_p = call ptr @llvm.threadlocal.address.p0(ptr @$STEPS_LEFT_GLOBAL)",
+            "%hd_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_deadline)",
+            "%cd_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_copy_deadline)",
+            "store i64 -1, ptr %sl_p, align 8",
+            "store i64 -1, ptr %hd_p, align 8",
+            "store i64 -1, ptr %cd_p, align 8",
+            "ret i32 0",
+        ]),
+    ])
+}
+
+/// Resets every freestanding runtime allocator, budget, arena, drop/clone stack, trap/failure,
+/// export-frame, and TLS singleton global back to its fresh-instance initial value so a host can
+/// safely reuse a WebAssembly instance or imported linear memory between requests without
+/// reconstructing linear memory.
+priv fn push_freestanding_wasm_reset(mut out: str, target: LlvmTarget, link: str, frame: FreestandingExportFrame, host_exports: FreestandingHostExports) {
+    let (h_link, reset_exp): (str, str) = match host_exports {
+        FreestandingHostExports.Omitted => (link.clone(), "")
+        FreestandingHostExports.OnDemand | FreestandingHostExports.Anchored => (
+            "",
+            freestanding_export_attr(target, "__blood_wasm_reset"),
+        )
+    }
+    let insts: Vec<str> = [
+        // Allocator state
+        "store i32 0, ptr @__blood_wasm_start, align 4",
+        "store i32 0, ptr @__blood_wasm_bump, align 4",
+        "store i32 0, ptr @__blood_wasm_top_free, align 4",
+        "call void @llvm.memset.p0.i32(ptr nonnull align 4 @__blood_wasm_bins, i8 0, i32 216, i1 false)",
+        "store i64 0, ptr @__blood_wasm_bmap, align 8",
+        "%errno_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_wasm_errno)",
+        "store i32 0, ptr %errno_p, align 4",
+        // Trap & failure state
+        "store { i32, i32, ptr, i32 } zeroinitializer, ptr @__blood_last_trap, align 4",
+        "%fail_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_fail)",
+        "store %FailTrace zeroinitializer, ptr %fail_p, align 8",
+        "%tcode_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)",
+        "store i32 0, ptr %tcode_p, align 4",
+        // Budgets & counters
+        "%ha_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_allocs)",
+        "store i64 0, ptr %ha_p, align 8",
+        "%hb_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_bytes)",
+        "store i64 0, ptr %hb_p, align 8",
+        "%hd_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_deadline)",
+        "store i64 -1, ptr %hd_p, align 8",
+        "%bc_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_buffer_copies)",
+        "store i64 0, ptr %bc_p, align 8",
+        "%cd_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_copy_deadline)",
+        "store i64 -1, ptr %cd_p, align 8",
+        "%sl_p = call ptr @llvm.threadlocal.address.p0(ptr @$STEPS_LEFT_GLOBAL)",
+        "store i64 -1, ptr %sl_p, align 8",
+        // Arena & scope
+        "%ab_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)",
+        "store ptr null, ptr %ab_p, align 4",
+        "%aw_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)",
+        "store i64 0, ptr %aw_p, align 8",
+        "%ad_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)",
+        "store ptr null, ptr %ad_p, align 4",
+        "%as_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_active_scope)",
+        "store ptr null, ptr %as_p, align 4",
+        // Cell drop & clone stacks
+        "%dh_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_head)",
+        "store ptr null, ptr %dh_p, align 4",
+        "%dl_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_len)",
+        "store i64 0, ptr %dl_p, align 8",
+        "%dc_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_cap)",
+        "store i64 0, ptr %dc_p, align 8",
+        "%dr_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_draining)",
+        "store i1 false, ptr %dr_p, align 1",
+        "%ch_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_head)",
+        "store ptr null, ptr %ch_p, align 4",
+        "%cl_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_len)",
+        "store i64 0, ptr %cl_p, align 8",
+        "%cc_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_cap)",
+        "store i64 0, ptr %cc_p, align 8",
+        "%cg_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_cloning)",
+        "store i1 false, ptr %cg_p, align 1",
+        "%cf_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_heap_free)",
+        "store ptr null, ptr %cf_p, align 4",
+        // Runtime singletons & continuation handle table
+        "store ptr null, ptr @__blood_cont_slots, align 4",
+        "store i32 0, ptr @__blood_cont_cap, align 4",
+        "store i32 1, ptr @__blood_cont_next_gen, align 4",
+        "store i64 0, ptr @__blood_cont_resume_val, align 8",
+        "store i32 0, ptr @__blood_cont_park_tag, align 4",
+        "store i32 0, ptr @__blood_cont_cancel_flag, align 4",
+        "%tls_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)",
+        "call void @llvm.memset.p0.i32(ptr nonnull align 16 %tls_p, i8 0, i32 512, i1 false)",
+        "call void @llvm.memset.p0.i32(ptr nonnull align 64 @__blood_rt_root, i8 0, i32 1024, i1 false)",
+    ]
+    if frame is FreestandingExportFrame.Tracked {
+        insts.push("%ef_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_frame)")
+        insts.push("store ptr null, ptr %ef_p, align 4")
+        insts.push("%ej_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)")
+        insts.push("store ptr null, ptr %ej_p, align 4")
+        insts.push("%cr_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_ctx_restore_head)")
+        insts.push("store ptr null, ptr %cr_p, align 4")
+        insts.push("%sc_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_stack_cap_head)")
+        insts.push("store ptr null, ptr %sc_p, align 4")
+    }
+    insts.push("ret void")
+    push_ir_fn(mut out, "define ${h_link}void @__blood_wasm_reset() ${reset_exp}#0", [
+        ("entry", insts),
+    ])
 }
 
 priv fn push_freestanding_unwind_and_jobs(mut out: str, link: str) {

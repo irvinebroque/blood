@@ -32,6 +32,7 @@ pub const CONT_TLS_END_OFF: u64 = 336u64
 /// Decimal IR spellings of continuation states on `TLS_CONT_STATE`.
 pub const CONT_STATE_RUNNING_IR: str = "${std.rt.CONT_STATE_RUNNING.to_i64()}"
 pub const CONT_STATE_RESUMING_IR: str = "1"
+pub const CONT_STATE_INTERRUPTED_IR: str = "${std.rt.CONT_STATE_INTERRUPTED.to_i64()}"
 pub const CONT_STATE_PARKING_IR: str = "-2"
 
 /// Bare-runtime C-ABI helper (`std.rt.cont_scratch_reserve_c`) that reserves `bytes` aligned to
@@ -39,6 +40,8 @@ pub const CONT_STATE_PARKING_IR: str = "-2"
 /// the frame address as `i64` (exact match for Blood's `@c_fn` `u64` ABI).
 pub const CONT_RESERVE_SYM: str = "@blood_rt_cont_scratch_reserve"
 pub const CONT_DECL_RESERVE: str = "declare i64 @blood_rt_cont_scratch_reserve(i64, i64, i64, i64) cold noinline"
+pub const CONT_DECL_TAKE_RESUME_VAL: str = "declare i64 @__blood_cont_take_resume_val() nounwind"
+pub const CONT_DECL_IS_CANCELLING: str = "declare i1 @__blood_cont_is_cancelling() nounwind"
 
 /// Canonical LLVM basic-block label names (without leading `%`) for one suspend site.
 pub struct ContSiteLabels {
@@ -46,6 +49,7 @@ pub struct ContSiteLabels {
     pub resume: str,
     pub check: str,
     pub ok: str,
+    pub cancel: str,
 }
 
 /// LLVM entry-block storage cell backing one register, slot, or drop-flag bitset across suspension.
@@ -81,8 +85,17 @@ pub enum ContIndirectTarget {
 pub enum ContReenter {
     /// Leaf `Park.Wait`: clears `TLS_CONT_STATE` to `CONT_STATE_RUNNING` and jumps to `labels.ok`.
     DirectPark,
-    /// Direct `BirOp.Call`: re-enters `callee_sym` with zero-valued args matching `abi`, stores the
-    /// result according to `dest`, and jumps to `labels.check`.
+    /// Leaf suspending host import (`BirOp.CCall` with `sig.may_suspend`): never replays the host
+    /// call; checks cancel mode or reads `@__blood_cont_take_resume_val()` into `dest` and jumps
+    /// to `labels.ok`.
+    HostCall {
+        ret_abi: RetAbi,
+        dest: ContResultDest,
+        has_interrupt_take: bool = false,
+    },
+    /// Direct `BirOp.Call`: re-enters `callee_sym` with zero-valued scalar args and top-down
+    /// re-passed borrowed/`mut`/slice args matching `abi`, stores the result according to `dest`,
+    /// and jumps to `labels.check`.
     DirectCall {
         callee_sym: str,
         abi: FnAbi,
@@ -90,9 +103,11 @@ pub enum ContReenter {
         sret_ptr: str,
         dest: ContResultDest,
         blame_ptr: str,
+        repass_args: Vec<BirCallArg> = [],
     },
-    /// Indirect `BirOp.CallFn`: re-enters the verified indirect target with zero-valued args plus
-    /// its `ptr` closure env, stores the result according to `dest`, and jumps to `labels.check`.
+    /// Indirect `BirOp.CallFn`: re-enters the verified indirect target with zero-valued scalar
+    /// args and top-down re-passed borrowed/`mut`/slice args plus its `ptr` closure env, stores
+    /// the result according to `dest`, and jumps to `labels.check`.
     IndirectCall {
         target: ContIndirectTarget,
         abi: FnAbi,
@@ -100,21 +115,26 @@ pub enum ContReenter {
         sret_ptr: str,
         dest: ContResultDest,
         blame_ptr: str,
+        repass_args: Vec<BirCallArg> = [],
     },
 }
 
-/// Returns `true` iff `target` supports stackless continuation lowering (64-bit native targets).
+/// Returns `true` iff `target` supports stackless continuation lowering (64-bit native & 32-bit Wasm).
 @inline
 priv fn cont_target_supported(target: LlvmTarget) -> bool {
-    target_ptr_width(target) is PtrWidth.B64
+    target_ptr_width(target) is PtrWidth.B64 || target_ptr_width(target) is PtrWidth.B32
 }
 
 /// Returns `true` iff `f`, `fe`, and `layout` satisfy every precondition for continuation splitting.
 priv fn cont_fn_eligible(target: LlvmTarget, f: BirFunction, fe: FnEmitter, layout: FnFrameLayout) -> bool {
-    if !cont_target_supported(target) || f.signal_safe || !(f.export_name is Option.None) || !(f.budget is Option.None) {
+    if !cont_target_supported(target) || f.signal_safe {
         return false
     }
-    if (fe.steps is StepCount.Own) || fe.saves_heap || fe.saves_copies {
+    let is_wasm: bool = target_is_wasm(target)
+    if !is_wasm && (!(f.export_name is Option.None) || !(f.budget is Option.None)) {
+        return false
+    }
+    if !is_wasm && ((fe.steps is StepCount.Own) || fe.saves_heap || fe.saves_copies) {
         return false
     }
     layout.fn_def == f.def
@@ -130,7 +150,7 @@ priv fn cont_fn_eligible(target: LlvmTarget, f: BirFunction, fe: FnEmitter, layo
         && layout.max_size <= CONT_MATERIALIZE_PAYLOAD_MAX
 }
 
-/// Returns the four canonical block labels (without `%`) for 1-based `state_id`.
+/// Returns the canonical block labels (without `%`) for 1-based `state_id`.
 priv fn cont_site_labels(state_id: u16) -> ContSiteLabels {
     let id: u64 = state_id.to_u64()
     ContSiteLabels {
@@ -138,6 +158,7 @@ priv fn cont_site_labels(state_id: u16) -> ContSiteLabels {
         resume: "cont_resume_$id",
         check: "cont_chk_$id",
         ok: "cont_ok_$id",
+        cancel: "cont_cancel_$id",
     }
 }
 
@@ -148,13 +169,67 @@ priv fn cont_push_decl_once(mut fe: FnEmitter, move row: EmitRow) {
     fe.traps.sites.push(move row)
 }
 
-/// Registers the TLS singleton, `@llvm.trap`, `DECL_MEMCPY`, and `@blood_rt_cont_scratch_reserve`
+/// Registers the TLS singleton, `@llvm.trap`, memcpy intrinsic, and `@blood_rt_cont_scratch_reserve`
 /// declarations at most once in `fe.traps.sites`.
 priv fn cont_register_decls(mut fe: FnEmitter, c: FnCtx) {
     cont_push_decl_once(mut fe, rt_cell_row(c.rt_mode, c.target, .Tls))
     cont_push_decl_once(mut fe, c_decl("llvm.trap", DECL_TRAP))
-    cont_push_decl_once(mut fe, c_decl("llvm.memcpy.p0.p0.i64", DECL_MEMCPY))
+    if target_ptr_width(c.target) is PtrWidth.B32 {
+        cont_push_decl_once(mut fe, c_decl("llvm.memcpy.p0.p0.i32", "declare void @llvm.memcpy.p0.p0.i32(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i32, i1 immarg)"))
+    } else {
+        cont_push_decl_once(mut fe, c_decl("llvm.memcpy.p0.p0.i64", DECL_MEMCPY))
+    }
     cont_push_decl_once(mut fe, c_decl("blood_rt_cont_scratch_reserve", CONT_DECL_RESERVE))
+}
+
+priv fn cont_idx_ty(pw: PtrWidth) -> str {
+    if pw is PtrWidth.B32 { "i32" } else { "i64" }
+}
+
+priv fn cont_emit_load_tls_end(mut out: str, pw: PtrWidth, pfx: str, ep_ssa: str, dst_ptr: str) {
+    out.push("  "); out.push(pfx); out.push("_i64 = load i64, ptr "); out.push(ep_ssa); out.push(", align 8\n")
+    if pw is PtrWidth.B32 {
+        out.push("  "); out.push(pfx); out.push("_i32 = trunc i64 "); out.push(pfx); out.push("_i64 to i32\n")
+        out.push("  "); out.push(dst_ptr); out.push(" = inttoptr i32 "); out.push(pfx); out.push("_i32 to ptr\n")
+    } else {
+        out.push("  "); out.push(dst_ptr); out.push(" = inttoptr i64 "); out.push(pfx); out.push("_i64 to ptr\n")
+    }
+}
+
+priv fn cont_emit_store_tls_end(mut out: str, pw: PtrWidth, pfx: str, src_ptr: str, ep_ssa: str) {
+    if pw is PtrWidth.B32 {
+        out.push("  "); out.push(pfx); out.push("_p32 = ptrtoint ptr "); out.push(src_ptr); out.push(" to i32\n")
+        out.push("  "); out.push(pfx); out.push("_p64 = zext i32 "); out.push(pfx); out.push("_p32 to i64\n")
+        out.push("  store i64 "); out.push(pfx); out.push("_p64, ptr "); out.push(ep_ssa); out.push(", align 8\n")
+    } else {
+        out.push("  "); out.push(pfx); out.push("_p64 = ptrtoint ptr "); out.push(src_ptr); out.push(" to i64\n")
+        out.push("  store i64 "); out.push(pfx); out.push("_p64, ptr "); out.push(ep_ssa); out.push(", align 8\n")
+    }
+}
+
+priv fn cont_emit_memcpy(mut out: str, pw: PtrWidth, dst_align: u64, dst_ptr: str, src_align: u64, src_ptr: str, bytes: u64) {
+    if pw is PtrWidth.B32 {
+        out.push("  call void @llvm.memcpy.p0.p0.i32(ptr nonnull align "); out.push_u64(dst_align)
+        out.push(" "); out.push(dst_ptr); out.push(", ptr nonnull align "); out.push_u64(src_align)
+        out.push(" "); out.push(src_ptr); out.push(", i32 "); out.push_u64(bytes); out.push(", i1 false)\n")
+    } else {
+        out.push("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align "); out.push_u64(dst_align)
+        out.push(" "); out.push(dst_ptr); out.push(", ptr nonnull align "); out.push_u64(src_align)
+        out.push(" "); out.push(src_ptr); out.push(", i64 "); out.push_u64(bytes); out.push(", i1 false)\n")
+    }
+}
+
+priv fn cont_emit_zero_ret(mut out: str, fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo) {
+    match c.abi.ret {
+        RetAbi.Sret { size, .. } => {
+            if size > 0u64 { zero_value(mut out, fe, c, m, mut memo, c.f.return_type, "%__sret", ValueStorage.Slot) }
+            out.push("  ret void\n")
+        },
+        RetAbi.Coerced => out.push("  ret { i64, i64 } zeroinitializer\n"),
+        RetAbi.Scalar { value: av } => {
+            out.push("  ret "); out.push(llvm_value_ty(av)); out.push(" "); out.push(llvm_zero_value(av)); out.push("\n")
+        },
+    }
 }
 
 priv fn cont_validate_site(c: FnCtx, fe: FnEmitter, layout: FnFrameLayout, site_idx: u64) -> SiteFrameLayout fails { BodyGap } {
@@ -180,12 +255,13 @@ priv fn cont_validate_site(c: FnCtx, fe: FnEmitter, layout: FnFrameLayout, site_
     if f_end > layout.fields.len() {
         fail BodyGap { reason: "continuation site field range out of bounds" }
     }
+    let pal: u64 = ptr_bytes(target_ptr_width(c.target))
     let rt_count: u64 = 0u64
     for fi in sf.field_start..f_end {
         let fld = layout.fields[fi]
         if fld.kind is FrameItemKind.ResumeTarget {
-            if fld.size != 8u64 || fld.align != 8u64 {
-                fail BodyGap { reason: "ResumeTarget field must be 8-byte aligned and 8 bytes wide" }
+            if fld.size != pal || fld.align != pal {
+                fail BodyGap { reason: "ResumeTarget field must match target pointer size and alignment" }
             }
             rt_count += 1u64
             if rt_count > 1u64 { fail BodyGap { reason: "duplicate ResumeTarget field in continuation site" } }
@@ -240,9 +316,11 @@ priv fn cont_site_has_spilled_fn(m: BirModule, c: FnCtx, layout: FnFrameLayout, 
     if cu >= c.f.reg_types.len() { return false }
     let ty: u32 = c.f.reg_types[cu]
     if ty.to_u64() >= m.types.len() || !(m.types[ty.to_u64()] is BirTypeNode.Fn) { return false }
+    let pal: u64 = ptr_bytes(target_ptr_width(c.target))
+    let want_sz: u64 = 2u64 * pal
     for fi in sf.field_start..(sf.field_start + sf.field_len) {
         let fld = layout.fields[fi]
-        if fld.kind is FrameItemKind.Reg { id } && id == callee_reg && fld.size == 16u64 && fld.align >= 8u64 {
+        if fld.kind is FrameItemKind.Reg { id } && id == callee_reg && fld.size == want_sz && fld.align >= pal {
             return true
         }
     }
@@ -267,20 +345,22 @@ priv fn cont_emit_prologue(
         let _ = cont_validate_site(c, fe, layout, si)?
     }
     cont_register_decls(mut fe, c)
+    let pw: PtrWidth = target_ptr_width(c.target)
+    let idx: str = cont_idx_ty(pw)
     let rc = rt_singleton(RtSingleton.Tls)
     let n: u64 = fresh_tmp(mut fe)
     let st_off: str = ir_id("", CONT_TLS_STATE_OFF)
     let end_off: str = ir_id("", CONT_TLS_END_OFF)
 
     out.push("  %ctp_tp_"); out.push_u64(n); out.push(" = "); out.push(rt_tls_addr_call(c.rt_mode, c.target, rc.sym)); out.push("\n")
-    out.push("  %ctp_stp_"); out.push_u64(n); out.push(" = getelementptr i8, ptr %ctp_tp_"); out.push_u64(n); out.push(", i64 "); out.push(st_off); out.push("\n")
+    out.push("  %ctp_stp_"); out.push_u64(n); out.push(" = getelementptr i8, ptr %ctp_tp_"); out.push_u64(n); out.push(", "); out.push(idx); out.push(" "); out.push(st_off); out.push("\n")
     out.push("  %ctp_st_"); out.push_u64(n); out.push(" = load i64, ptr %ctp_stp_"); out.push_u64(n); out.push(", align 8\n")
     out.push("  %ctp_res_"); out.push_u64(n); out.push(" = icmp eq i64 %ctp_st_"); out.push_u64(n); out.push(", "); out.push(CONT_STATE_RESUMING_IR); out.push("\n")
     out.push("  br i1 %ctp_res_"); out.push_u64(n); out.push(", label %ctp_disp_"); out.push_u64(n); out.push(", label %"); out.push(normal_entry_label); out.push(", !prof !0\n")
 
     out.push("ctp_disp_"); out.push_u64(n); out.push(":\n")
-    out.push("  %ctp_ep_"); out.push_u64(n); out.push(" = getelementptr i8, ptr %ctp_tp_"); out.push_u64(n); out.push(", i64 "); out.push(end_off); out.push("\n")
-    out.push("  %ctp_cur_"); out.push_u64(n); out.push(" = load ptr, ptr %ctp_ep_"); out.push_u64(n); out.push(", align 8\n")
+    out.push("  %ctp_ep_"); out.push_u64(n); out.push(" = getelementptr i8, ptr %ctp_tp_"); out.push_u64(n); out.push(", "); out.push(idx); out.push(" "); out.push(end_off); out.push("\n")
+    cont_emit_load_tls_end(mut out, pw, "%ctp_cur_${n}", "%ctp_ep_${n}", "%ctp_cur_${n}")
     out.push("  %ctp_ok_"); out.push_u64(n); out.push(" = icmp ne ptr %ctp_cur_"); out.push_u64(n); out.push(", null\n")
     out.push("  br i1 %ctp_ok_"); out.push_u64(n); out.push(", label %ctp_sw_"); out.push_u64(n); out.push(", label %ctp_bad_"); out.push_u64(n); out.push(", !prof !1\n")
 
@@ -300,25 +380,57 @@ priv fn cont_emit_prologue(
 }
 
 /// Emits the shared post-call park check block `labels.check`: if `TLS_CONT_STATE == -2`
-/// (`CONT_STATE_PARKING`), branches to `labels.save` (`!prof !0`), else branches to `labels.ok`.
+/// (`CONT_STATE_PARKING`), branches to `labels.save` (`!prof !0`), if `cancel_label` is non-empty
+/// and `TLS_CONT_STATE == -1` (`CONT_STATE_INTERRUPTED`), branches to `cancel_label`, else
+/// branches to `labels.ok`.
 priv fn cont_emit_park_check(
     mut out: str,
     mut fe: FnEmitter,
     c: FnCtx,
     labels: ContSiteLabels,
+    cancel_label: str = "",
 ) fails { BodyGap } {
-    if !cont_target_supported(c.target) { fail BodyGap { reason: "stackless continuation lowering requires a 64-bit target" } }
+    if !cont_target_supported(c.target) { fail BodyGap { reason: "stackless continuation lowering requires a 32-bit or 64-bit target" } }
     cont_register_decls(mut fe, c)
+    let pw: PtrWidth = target_ptr_width(c.target)
+    let idx: str = cont_idx_ty(pw)
     let rc = rt_singleton(RtSingleton.Tls)
     let n: u64 = fresh_tmp(mut fe)
     let st_off: str = ir_id("", CONT_TLS_STATE_OFF)
 
     out.push(labels.check); out.push(":\n")
     out.push("  %ctk_tp_"); out.push_u64(n); out.push(" = "); out.push(rt_tls_addr_call(c.rt_mode, c.target, rc.sym)); out.push("\n")
-    out.push("  %ctk_stp_"); out.push_u64(n); out.push(" = getelementptr i8, ptr %ctk_tp_"); out.push_u64(n); out.push(", i64 "); out.push(st_off); out.push("\n")
+    out.push("  %ctk_stp_"); out.push_u64(n); out.push(" = getelementptr i8, ptr %ctk_tp_"); out.push_u64(n); out.push(", "); out.push(idx); out.push(" "); out.push(st_off); out.push("\n")
     out.push("  %ctk_st_"); out.push_u64(n); out.push(" = load i64, ptr %ctk_stp_"); out.push_u64(n); out.push(", align 8\n")
-    out.push("  %ctk_pk_"); out.push_u64(n); out.push(" = icmp eq i64 %ctk_st_"); out.push_u64(n); out.push(", "); out.push(CONT_STATE_PARKING_IR); out.push("\n")
-    out.push("  br i1 %ctk_pk_"); out.push_u64(n); out.push(", label %"); out.push(labels.save); out.push(", label %"); out.push(labels.ok); out.push(", !prof !0\n")
+    if cancel_label.len() == 0u64 {
+        out.push("  %ctk_pk_"); out.push_u64(n); out.push(" = icmp eq i64 %ctk_st_"); out.push_u64(n); out.push(", "); out.push(CONT_STATE_PARKING_IR); out.push("\n")
+        out.push("  br i1 %ctk_pk_"); out.push_u64(n); out.push(", label %"); out.push(labels.save); out.push(", label %"); out.push(labels.ok); out.push(", !prof !0\n")
+    } else {
+        out.push("  %ctk_run_"); out.push_u64(n); out.push(" = icmp eq i64 %ctk_st_"); out.push_u64(n); out.push(", "); out.push(CONT_STATE_RUNNING_IR); out.push("\n")
+        out.push("  br i1 %ctk_run_"); out.push_u64(n); out.push(", label %"); out.push(labels.ok); out.push(", label %ctk_slow_"); out.push_u64(n); out.push(", !prof !1\n")
+        out.push("ctk_slow_"); out.push_u64(n); out.push(":\n")
+        out.push("  %ctk_pk_"); out.push_u64(n); out.push(" = icmp eq i64 %ctk_st_"); out.push_u64(n); out.push(", "); out.push(CONT_STATE_PARKING_IR); out.push("\n")
+        out.push("  br i1 %ctk_pk_"); out.push_u64(n); out.push(", label %"); out.push(labels.save); out.push(", label %ctk_irq_"); out.push_u64(n); out.push("\n")
+        out.push("ctk_irq_"); out.push_u64(n); out.push(":\n")
+        out.push("  %ctk_ic_"); out.push_u64(n); out.push(" = icmp eq i64 %ctk_st_"); out.push_u64(n); out.push(", "); out.push(CONT_STATE_INTERRUPTED_IR); out.push("\n")
+        out.push("  br i1 %ctk_ic_"); out.push_u64(n); out.push(", label %"); out.push(cancel_label); out.push(", label %"); out.push(labels.ok); out.push("\n")
+    }
+}
+
+/// Emits the cold cancel block `labels.cancel`: runs `cleanup_slots` (dropping every live owned
+/// slot according to its restored `%full_<id>` guard or entry zeroing) while preserving
+/// `TLS_CONT_STATE == -1` (`CONT_STATE_INTERRUPTED`), zeroes `%__sret`, and returns zero.
+priv fn cont_emit_cancel_block(
+    mut out: str,
+    mut fe: FnEmitter,
+    c: FnCtx,
+    m: BirModule,
+    mut memo: EmitMemo,
+    labels: ContSiteLabels,
+) fails { BodyGap } {
+    out.push(labels.cancel); out.push(":\n")
+    cleanup_slots(mut out, mut fe, c, m, mut memo)?
+    cont_emit_zero_ret(mut out, fe, c, m, mut memo)
 }
 
 /// Emits the cold save block `labels.save` for `layout.sites[site_idx]`.
@@ -341,6 +453,9 @@ priv fn cont_emit_save_block(
 ) fails { BodyGap } {
     let sf = cont_validate_site(c, fe, layout, site_idx)?
     cont_register_decls(mut fe, c)
+    let pw: PtrWidth = target_ptr_width(c.target)
+    let pal: u64 = ptr_bytes(pw)
+    let idx: str = cont_idx_ty(pw)
     let labels = cont_site_labels(sf.state_id)
     let rc = rt_singleton(RtSingleton.Tls)
     let n: u64 = fresh_tmp(mut fe)
@@ -348,17 +463,27 @@ priv fn cont_emit_save_block(
 
     out.push(labels.save); out.push(":\n")
     out.push("  %cts_tp_"); out.push_u64(n); out.push(" = "); out.push(rt_tls_addr_call(c.rt_mode, c.target, rc.sym)); out.push("\n")
-    out.push("  %cts_ep_"); out.push_u64(n); out.push(" = getelementptr i8, ptr %cts_tp_"); out.push_u64(n); out.push(", i64 "); out.push(end_off); out.push("\n")
-    out.push("  %cts_sc_"); out.push_u64(n); out.push(" = load ptr, ptr %cts_ep_"); out.push_u64(n); out.push(", align 8\n")
+    out.push("  %cts_ep_"); out.push_u64(n); out.push(" = getelementptr i8, ptr %cts_tp_"); out.push_u64(n); out.push(", "); out.push(idx); out.push(" "); out.push(end_off); out.push("\n")
+    cont_emit_load_tls_end(mut out, pw, "%cts_sc_${n}", "%cts_ep_${n}", "%cts_sc_${n}")
     out.push("  %cts_sc_ok_"); out.push_u64(n); out.push(" = icmp ne ptr %cts_sc_"); out.push_u64(n); out.push(", null\n")
     out.push("  br i1 %cts_sc_ok_"); out.push_u64(n); out.push(", label %cts_res_"); out.push_u64(n); out.push(", label %cts_bad_"); out.push_u64(n); out.push(", !prof !1\n")
 
     out.push("cts_res_"); out.push_u64(n); out.push(":\n")
-    out.push("  %cts_sci_"); out.push_u64(n); out.push(" = ptrtoint ptr %cts_sc_"); out.push_u64(n); out.push(" to i64\n")
+    if pw is PtrWidth.B32 {
+        out.push("  %cts_sc32_"); out.push_u64(n); out.push(" = ptrtoint ptr %cts_sc_"); out.push_u64(n); out.push(" to i32\n")
+        out.push("  %cts_sci_"); out.push_u64(n); out.push(" = zext i32 %cts_sc32_"); out.push_u64(n); out.push(" to i64\n")
+    } else {
+        out.push("  %cts_sci_"); out.push_u64(n); out.push(" = ptrtoint ptr %cts_sc_"); out.push_u64(n); out.push(" to i64\n")
+    }
     out.push("  %cts_fri_"); out.push_u64(n); out.push(" = call i64 "); out.push(CONT_RESERVE_SYM)
     out.push("(i64 %cts_sci_"); out.push_u64(n); out.push(", i64 "); out.push_u64(sf.size)
     out.push(", i64 "); out.push_u64(sf.align); out.push(", i64 "); out.push_u64(sf.state_id.to_u64()); out.push(")\n")
-    out.push("  %cts_fr_"); out.push_u64(n); out.push(" = inttoptr i64 %cts_fri_"); out.push_u64(n); out.push(" to ptr\n")
+    if pw is PtrWidth.B32 {
+        out.push("  %cts_fr32_"); out.push_u64(n); out.push(" = trunc i64 %cts_fri_"); out.push_u64(n); out.push(" to i32\n")
+        out.push("  %cts_fr_"); out.push_u64(n); out.push(" = inttoptr i32 %cts_fr32_"); out.push_u64(n); out.push(" to ptr\n")
+    } else {
+        out.push("  %cts_fr_"); out.push_u64(n); out.push(" = inttoptr i64 %cts_fri_"); out.push_u64(n); out.push(" to ptr\n")
+    }
     out.push("  %cts_fr_ok_"); out.push_u64(n); out.push(" = icmp ne ptr %cts_fr_"); out.push_u64(n); out.push(", null\n")
     out.push("  br i1 %cts_fr_ok_"); out.push_u64(n); out.push(", label %cts_cp_"); out.push_u64(n); out.push(", label %cts_bad_"); out.push_u64(n); out.push(", !prof !1\n")
 
@@ -368,34 +493,55 @@ priv fn cont_emit_save_block(
         if fld.size == 0u64 { continue }
         let fn_id: u64 = fi - sf.field_start
         out.push("  %cts_dst_"); out.push_u64(n); out.push("_"); out.push_u64(fn_id)
-        out.push(" = getelementptr inbounds i8, ptr %cts_fr_"); out.push_u64(n); out.push(", i64 "); out.push_u64(fld.offset); out.push("\n")
+        out.push(" = getelementptr inbounds i8, ptr %cts_fr_"); out.push_u64(n); out.push(", "); out.push(idx); out.push(" "); out.push_u64(fld.offset); out.push("\n")
         if fld.kind is FrameItemKind.ResumeTarget {
-            if resume_code_slot.ptr.len() == 0u64 || !cont_is_pow2(resume_code_slot.align) || resume_code_slot.align < 8u64 {
+            if resume_code_slot.ptr.len() == 0u64 || !cont_is_pow2(resume_code_slot.align) || resume_code_slot.align < pal {
                 fail BodyGap { reason: "missing or underaligned entry-block resume_code_slot for ResumeTarget" }
             }
             out.push("  %cts_rt_"); out.push_u64(n); out.push("_"); out.push_u64(fn_id)
-            out.push(" = load ptr, ptr "); out.push(resume_code_slot.ptr); out.push(", align 8\n")
+            out.push(" = load ptr, ptr "); out.push(resume_code_slot.ptr); out.push(", align "); out.push_u64(pal); out.push("\n")
             out.push("  store ptr %cts_rt_"); out.push_u64(n); out.push("_"); out.push_u64(fn_id)
-            out.push(", ptr %cts_dst_"); out.push_u64(n); out.push("_"); out.push_u64(fn_id); out.push(", align 8\n")
+            out.push(", ptr %cts_dst_"); out.push_u64(n); out.push("_"); out.push_u64(fn_id); out.push(", align "); out.push_u64(pal); out.push("\n")
+        } else if fld.kind is FrameItemKind.DropFlags && drop_flags_cell.ptr.len() == 0u64 {
+            // Pack guarded `%full_<slot>` bits directly into the continuation frame's DropFlags bytes.
+            for bi in 0u64..fld.size {
+                let acc: str = "0"
+                let step_k: u64 = 0u64
+                for df in layout.drop_flags {
+                    if df.site_idx != site_idx { continue }
+                    let b_u64: u64 = df.bit.to_u64()
+                    if (b_u64 >> 3u64) != bi { continue }
+                    let sh: u64 = b_u64 & 7u64
+                    let su: u64 = df.slot.to_u64()
+                    let bit_val: str = if su < c.f.slots.len() && c.f.slots[su].guarded {
+                        let b1: str = "%cts_dfb_${n}_${bi}_${step_k}"
+                        let b8: str = "%cts_dfz_${n}_${bi}_${step_k}"
+                        out.push("  "); out.push(b1); out.push(" = load i1, ptr %full_"); out.push_u64(su); out.push(", align 1\n")
+                        out.push("  "); out.push(b8); out.push(" = zext i1 "); out.push(b1); out.push(" to i8\n")
+                        if sh > 0u64 {
+                            let bs: str = "%cts_dfs_${n}_${bi}_${step_k}"
+                            out.push("  "); out.push(bs); out.push(" = shl i8 "); out.push(b8); out.push(", "); out.push_u64(sh); out.push("\n")
+                            bs
+                        } else { b8 }
+                    } else {
+                        ir_id("", 1u64 << sh)
+                    }
+                    let nxt: str = "%cts_dfa_${n}_${bi}_${step_k}"
+                    out.push("  "); out.push(nxt); out.push(" = or i8 "); out.push(acc); out.push(", "); out.push(bit_val); out.push("\n")
+                    acc = nxt
+                    step_k += 1u64
+                }
+                let bp: str = "%cts_dfp_${n}_${bi}"
+                out.push("  "); out.push(bp); out.push(" = getelementptr inbounds i8, ptr %cts_dst_"); out.push_u64(n); out.push("_"); out.push_u64(fn_id); out.push(", "); out.push(idx); out.push(" "); out.push_u64(bi); out.push("\n")
+                out.push("  store i8 "); out.push(acc); out.push(", ptr "); out.push(bp); out.push(", align 1\n")
+            }
         } else {
             let src = cont_lookup_cell(fld, reg_cells, slot_cells, drop_flags_cell)?
-            out.push("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align "); out.push_u64(fld.align)
-            out.push(" %cts_dst_"); out.push_u64(n); out.push("_"); out.push_u64(fn_id)
-            out.push(", ptr nonnull align "); out.push_u64(src.align); out.push(" "); out.push(src.ptr)
-            out.push(", i64 "); out.push_u64(fld.size); out.push(", i1 false)\n")
+            cont_emit_memcpy(mut out, pw, fld.align, "%cts_dst_${n}_${fn_id}", src.align, src.ptr, fld.size)
         }
     }
 
-    match c.abi.ret {
-        RetAbi.Sret { size, .. } => {
-            if size > 0u64 { zero_value(mut out, fe, c, m, mut memo, c.f.return_type, "%__sret", ValueStorage.Slot) }
-            out.push("  ret void\n")
-        },
-        RetAbi.Coerced => out.push("  ret { i64, i64 } zeroinitializer\n"),
-        RetAbi.Scalar { value: av } => {
-            out.push("  ret "); out.push(llvm_value_ty(av)); out.push(" "); out.push(llvm_zero_value(av)); out.push("\n")
-        },
-    }
+    cont_emit_zero_ret(mut out, fe, c, m, mut memo)
 
     out.push("cts_bad_"); out.push_u64(n); out.push(":\n")
     out.push("  call void @llvm.trap()\n")
@@ -494,11 +640,224 @@ priv fn cont_emit_resume_call_instr(
     }
 }
 
-/// Emits the cold resume block `labels.resume` for `layout.sites[site_idx]`.
-/// Verifies `sf.kind` matches `reenter`, restores all non-zero-sized fields, writes any restored
-/// `ResumeTarget` pointer back into `resume_code_slot` (so a subsequent re-park saves the same
-/// target), advances `TLS_CONT_END` by `size + zext(inner_pad)`, and either clears `TLS_CONT_STATE`
-/// to `0` (`DirectPark`) or re-enters the suspended callee and branches to `labels.check`.
+/// Renders resume call arguments, supporting top-down re-passing of `RefPtr` / `UnpackedSlice`
+/// arguments from the caller's already-restored stack/params and valid non-null entry-block dummy
+/// allocas for `AggregateByMovePtr` arguments.
+priv fn cont_render_resume_call_args(
+    mut out: str,
+    mut fe: FnEmitter,
+    c: FnCtx,
+    m: BirModule,
+    mut memo: EmitMemo,
+    n: u64,
+    abi: FnAbi,
+    form: ContCallForm,
+    sret_ty: str,
+    sret_ptr: str,
+    blame_ptr: str,
+    env_ir: str,
+    repass_args: [BirCallArg],
+    reg_cells: [ContCell],
+    slot_cells: [ContCell],
+    site_block_idx: u64,
+    site_inst_idx: u64,
+) -> str fails { BodyGap } {
+    let args: Vec<str> = Vec.new()
+    let pal: u64 = ptr_bytes(target_ptr_width(c.target))
+    if abi.ret is RetAbi.Sret { size, align, .. } {
+        if sret_ptr.len() == 0u64 || sret_ty.len() == 0u64 {
+            fail BodyGap { reason: "missing sret_ptr/sret_ty for continuation resume call" }
+        }
+        args.push(render_sret_sized(sret_ty, size, align, SretAccess.Blood, sret_ptr))
+    }
+    for ai in 0u64..abi.params.len() {
+        let pa = abi.params[ai]
+        match pa {
+            ParamAbi.Scalar { value: av } => args.push("${llvm_value_ty(av)} ${llvm_zero_value(av)}"),
+            ParamAbi.Coerced => args.push("{ i64, i64 } zeroinitializer"),
+            ParamAbi.AggregateByMovePtr { size, align, .. } => {
+                let dsz: u64 = if size > 0u64 { size } else { 1u64 }
+                let dal: u64 = if align > 0u64 { align } else { 1u64 }
+                let dnm: str = "%cdm_${n}_${ai}"
+                fe.allocas.push(IrAlloca { name: dnm.clone(), ty: "[${dsz} x i8]", align: dal })
+                args.push("ptr nonnull align ${dal} ${dnm}")
+            },
+            ParamAbi.RefPtr { align, .. } => {
+                if ai >= repass_args.len() {
+                    fail BodyGap { reason: "missing repass_arg for RefPtr continuation resume parameter" }
+                }
+                let live_ptr: str = match repass_args[ai] {
+                    BirCallArg.ByPlace { place, .. } => {
+                        let su: u64 = place.root.to_u64()
+                        if place.projections.len() == 0u64 && su < fe.frame.slots.len() && fe.frame.slots[su] is SlotStorage.SsaView { ptr, .. } {
+                            ptr.clone()
+                        } else {
+                            let (p, _) = place_ptr(mut out, mut fe, c, m, mut memo, place)?
+                            p
+                        }
+                    },
+                    BirCallArg.ByValue { reg, .. } => {
+                        let ru: u64 = reg.to_u64()
+                        if ru >= reg_cells.len() || reg_cells[ru].ptr.len() == 0u64 {
+                            fail BodyGap { reason: "RefPtr ByValue repass reg $reg lacks a restored cell" }
+                        }
+                        reg_cells[ru].ptr.clone()
+                    },
+                }
+                let ral: u64 = if align > 0u64 { align } else { 1u64 }
+                args.push("ptr nonnull align ${ral} ${live_ptr}")
+            },
+            ParamAbi.UnpackedSlice { .. } => {
+                if ai >= repass_args.len() {
+                    fail BodyGap { reason: "missing repass_arg for UnpackedSlice continuation resume parameter" }
+                }
+                match repass_args[ai] {
+                    BirCallArg.ByPlace { place, .. } => {
+                        let su: u64 = place.root.to_u64()
+                        if place.projections.len() == 0u64 && su < fe.frame.slots.len() && fe.frame.slots[su] is SlotStorage.SsaSlice { ptr, len } {
+                            args.push("ptr ${ptr}")
+                            args.push("i64 ${len}")
+                        } else {
+                            let (p, pty) = place_ptr(mut out, mut fe, c, m, mut memo, place)?
+                            if place_is_str(m, place, pty) {
+                                let sop = str_ptr_len_at(mut out, mut fe, p)
+                                args.push("ptr ${sop.ptr}")
+                                args.push("i64 ${sop.len}")
+                            } else {
+                                let sv: str = "%ctr_sl_${n}_${ai}"
+                                out.push("  "); out.push(sv); out.push(" = load { ptr, i64 }, ptr "); out.push(p); out.push(", align "); out.push_u64(pal); out.push("\n")
+                                out.push("  "); out.push(sv); out.push("_p = extractvalue { ptr, i64 } "); out.push(sv); out.push(", 0\n")
+                                out.push("  "); out.push(sv); out.push("_l = extractvalue { ptr, i64 } "); out.push(sv); out.push(", 1\n")
+                                args.push("ptr ${sv}_p")
+                                args.push("i64 ${sv}_l")
+                            }
+                        }
+                    },
+                    BirCallArg.ByValue { reg, .. } => {
+                        let ru: u64 = reg.to_u64()
+                        // Check if `cont_demote_regs` placed a `LoadPlace` from a demoted slice slot before this call.
+                        let slice_cell: str = if ru < reg_cells.len() && reg_cells[ru].ptr.len() > 0u64 {
+                            reg_cells[ru].ptr.clone()
+                        } else {
+                            let found_sl: str = ""
+                            if site_block_idx < c.f.blocks.len() {
+                                let blk = c.f.blocks[site_block_idx]
+                                let scan: u64 = site_inst_idx
+                                while scan > 0u64 {
+                                    scan -= 1u64
+                                    match blk.insts[scan].op {
+                                        BirOp.LoadPlace { dst, place } => {
+                                            if dst == reg && place.projections.len() == 0u64 {
+                                                let su: u64 = place.root.to_u64()
+                                                if su < fe.frame.slots.len() && fe.frame.slots[su] is SlotStorage.SsaSlice { ptr, len } {
+                                                    args.push("ptr ${ptr}")
+                                                    args.push("i64 ${len}")
+                                                    found_sl = "__DONE__"
+                                                } else if su < slot_cells.len() && slot_cells[su].ptr.len() > 0u64 {
+                                                    found_sl = slot_cells[su].ptr.clone()
+                                                }
+                                                break
+                                            }
+                                        },
+                                        _ => (),
+                                    }
+                                }
+                            }
+                            found_sl
+                        }
+                        if slice_cell == "__DONE__" {
+                            ()
+                        } else if slice_cell.len() > 0u64 {
+                            if ru < c.f.reg_types.len() && (m.types[c.f.reg_types[ru].to_u64()] is BirTypeNode.Str) {
+                                let sop = str_ptr_len_at(mut out, mut fe, slice_cell)
+                                args.push("ptr ${sop.ptr}")
+                                args.push("i64 ${sop.len}")
+                            } else {
+                                let sv: str = "%ctr_sl_${n}_${ai}"
+                                out.push("  "); out.push(sv); out.push(" = load { ptr, i64 }, ptr "); out.push(slice_cell); out.push(", align "); out.push_u64(pal); out.push("\n")
+                                out.push("  "); out.push(sv); out.push("_p = extractvalue { ptr, i64 } "); out.push(sv); out.push(", 0\n")
+                                out.push("  "); out.push(sv); out.push("_l = extractvalue { ptr, i64 } "); out.push(sv); out.push(", 1\n")
+                                args.push("ptr ${sv}_p")
+                                args.push("i64 ${sv}_l")
+                            }
+                        } else {
+                            fail BodyGap { reason: "UnpackedSlice ByValue repass reg $reg lacks a restored slice slot" }
+                        }
+                    },
+                }
+            },
+        }
+    }
+    if abi.caller_site {
+        if blame_ptr.len() == 0u64 {
+            fail BodyGap { reason: "missing blame_ptr for caller_site continuation resume call" }
+        }
+        let pfx: str = match form { ContCallForm.Direct => "ptr ", ContCallForm.Indirect => "ptr nonnull " }
+        args.push("$pfx$blame_ptr")
+        args.push("i32 -1")
+    }
+    if form is ContCallForm.Indirect {
+        if env_ir.len() == 0u64 { fail BodyGap { reason: "missing env pointer for IndirectCall resume" } }
+        args.push("ptr $env_ir")
+    }
+    let res: str = ""
+    for i in 0u64..args.len() {
+        if i > 0u64 { res.push(", ") }
+        res.push(args[i])
+    }
+    res
+}
+
+priv fn cont_emit_host_resume_value(mut out: str, fe: FnEmitter, n: u64, pw: PtrWidth, ret_abi: RetAbi, dest: ContResultDest) fails { BodyGap } {
+    match dest {
+        ContResultDest.Discard => (),
+        ContResultDest.StoreCell { cell } => {
+            match ret_abi {
+                RetAbi.Scalar { value: av } => {
+                    if cell.ptr.len() == 0u64 || !cont_is_pow2(cell.align) {
+                        fail BodyGap { reason: "invalid Scalar host resume destination cell" }
+                    }
+                    let lty: str = llvm_value_ty(av)
+                    out.push("  %cth_raw_"); out.push_u64(n); out.push(" = call i64 @__blood_cont_take_resume_val()\n")
+                    let vnm: str = if lty == "i64" {
+                        "%cth_raw_$n"
+                    } else if lty == "i32" || lty == "i16" || lty == "i8" {
+                        let t: str = "%cth_tr_$n"
+                        out.push("  "); out.push(t); out.push(" = trunc i64 %cth_raw_"); out.push_u64(n); out.push(" to "); out.push(lty); out.push("\n")
+                        t
+                    } else if lty == "i1" {
+                        let t: str = "%cth_b_$n"
+                        out.push("  "); out.push(t); out.push(" = icmp ne i64 %cth_raw_"); out.push_u64(n); out.push(", 0\n")
+                        t
+                    } else if lty == "double" {
+                        let t: str = "%cth_f64_$n"
+                        out.push("  "); out.push(t); out.push(" = bitcast i64 %cth_raw_"); out.push_u64(n); out.push(" to double\n")
+                        t
+                    } else if lty == "float" {
+                        out.push("  %cth_f32i_"); out.push_u64(n); out.push(" = trunc i64 %cth_raw_"); out.push_u64(n); out.push(" to i32\n")
+                        let t: str = "%cth_f32_$n"
+                        out.push("  "); out.push(t); out.push(" = bitcast i32 %cth_f32i_"); out.push_u64(n); out.push(" to float\n")
+                        t
+                    } else if lty == "ptr" {
+                        let t: str = "%cth_p_$n"
+                        if pw is PtrWidth.B32 {
+                            out.push("  %cth_p32_"); out.push_u64(n); out.push(" = trunc i64 %cth_raw_"); out.push_u64(n); out.push(" to i32\n")
+                            out.push("  "); out.push(t); out.push(" = inttoptr i32 %cth_p32_"); out.push_u64(n); out.push(" to ptr\n")
+                        } else {
+                            out.push("  "); out.push(t); out.push(" = inttoptr i64 %cth_raw_"); out.push_u64(n); out.push(" to ptr\n")
+                        }
+                        t
+                    } else {
+                        fail BodyGap { reason: "unsupported HostCall resume scalar return type $lty" }
+                    }
+                    push_scalar_store(mut out, fe, lty, vnm, cell.ptr, cell.align, "%cth_bs_$n")
+                },
+                _ => fail BodyGap { reason: "HostCall resume currently supports Unit and Scalar return values" },
+            }
+        },
+    }
+}
+
 priv fn cont_emit_resume_block(
     mut out: str,
     mut fe: FnEmitter,
@@ -512,14 +871,38 @@ priv fn cont_emit_resume_block(
     drop_flags_cell: ContCell,
     reenter: ContReenter,
 ) fails { BodyGap } {
+    let dummy_memo = unit_emit_memo_for(m, c.target, empty_emit_syms("cont"))
+    cont_emit_resume_block_with(mut out, mut fe, c, m, mut dummy_memo, layout, site_idx, reg_cells, slot_cells, resume_code_slot, drop_flags_cell, reenter, 0u64, 0u64)?
+}
+
+priv fn cont_emit_resume_block_with(
+    mut out: str,
+    mut fe: FnEmitter,
+    c: FnCtx,
+    m: BirModule,
+    mut memo: EmitMemo,
+    layout: FnFrameLayout,
+    site_idx: u64,
+    reg_cells: [ContCell],
+    slot_cells: [ContCell],
+    resume_code_slot: ContCell,
+    drop_flags_cell: ContCell,
+    reenter: ContReenter,
+    site_block_idx: u64,
+    site_inst_idx: u64,
+) fails { BodyGap } {
     let sf = cont_validate_site(c, fe, layout, site_idx)?
     let kind_ok: bool = match sf.kind {
         FrameSiteKind.DirectPark => reenter is ContReenter.DirectPark,
+        FrameSiteKind.HostCall => reenter is ContReenter.HostCall,
         FrameSiteKind.DirectCall => reenter is ContReenter.DirectCall,
         FrameSiteKind.IndirectCall => reenter is ContReenter.IndirectCall,
     }
     if !kind_ok { fail BodyGap { reason: "ContReenter variant does not match SiteFrameLayout.kind" } }
     cont_register_decls(mut fe, c)
+    let pw: PtrWidth = target_ptr_width(c.target)
+    let pal: u64 = ptr_bytes(pw)
+    let idx: str = cont_idx_ty(pw)
     let labels = cont_site_labels(sf.state_id)
     let rc = rt_singleton(RtSingleton.Tls)
     let n: u64 = fresh_tmp(mut fe)
@@ -528,13 +911,19 @@ priv fn cont_emit_resume_block(
 
     out.push(labels.resume); out.push(":\n")
     out.push("  %ctr_tp_"); out.push_u64(n); out.push(" = "); out.push(rt_tls_addr_call(c.rt_mode, c.target, rc.sym)); out.push("\n")
-    out.push("  %ctr_ep_"); out.push_u64(n); out.push(" = getelementptr i8, ptr %ctr_tp_"); out.push_u64(n); out.push(", i64 "); out.push(end_off); out.push("\n")
-    out.push("  %ctr_cur_"); out.push_u64(n); out.push(" = load ptr, ptr %ctr_ep_"); out.push_u64(n); out.push(", align 8\n")
-    out.push("  %ctr_padp_"); out.push_u64(n); out.push(" = getelementptr inbounds i8, ptr %ctr_cur_"); out.push_u64(n); out.push(", i64 2\n")
+    out.push("  %ctr_ep_"); out.push_u64(n); out.push(" = getelementptr i8, ptr %ctr_tp_"); out.push_u64(n); out.push(", "); out.push(idx); out.push(" "); out.push(end_off); out.push("\n")
+    cont_emit_load_tls_end(mut out, pw, "%ctr_cur_${n}", "%ctr_ep_${n}", "%ctr_cur_${n}")
+    out.push("  %ctr_padp_"); out.push_u64(n); out.push(" = getelementptr inbounds i8, ptr %ctr_cur_"); out.push_u64(n); out.push(", "); out.push(idx); out.push(" 2\n")
     out.push("  %ctr_pad16_"); out.push_u64(n); out.push(" = load i16, ptr %ctr_padp_"); out.push_u64(n); out.push(", align 2\n")
-    out.push("  %ctr_pad_"); out.push_u64(n); out.push(" = zext i16 %ctr_pad16_"); out.push_u64(n); out.push(" to i64\n")
-    out.push("  %ctr_step_"); out.push_u64(n); out.push(" = add nuw i64 "); out.push_u64(sf.size); out.push(", %ctr_pad_"); out.push_u64(n); out.push("\n")
-    out.push("  %ctr_nxt_"); out.push_u64(n); out.push(" = getelementptr i8, ptr %ctr_cur_"); out.push_u64(n); out.push(", i64 %ctr_step_"); out.push_u64(n); out.push("\n")
+    if pw is PtrWidth.B32 {
+        out.push("  %ctr_pad_"); out.push_u64(n); out.push(" = zext i16 %ctr_pad16_"); out.push_u64(n); out.push(" to i32\n")
+        out.push("  %ctr_step_"); out.push_u64(n); out.push(" = add nuw i32 "); out.push_u64(sf.size); out.push(", %ctr_pad_"); out.push_u64(n); out.push("\n")
+        out.push("  %ctr_nxt_"); out.push_u64(n); out.push(" = getelementptr i8, ptr %ctr_cur_"); out.push_u64(n); out.push(", i32 %ctr_step_"); out.push_u64(n); out.push("\n")
+    } else {
+        out.push("  %ctr_pad_"); out.push_u64(n); out.push(" = zext i16 %ctr_pad16_"); out.push_u64(n); out.push(" to i64\n")
+        out.push("  %ctr_step_"); out.push_u64(n); out.push(" = add nuw i64 "); out.push_u64(sf.size); out.push(", %ctr_pad_"); out.push_u64(n); out.push("\n")
+        out.push("  %ctr_nxt_"); out.push_u64(n); out.push(" = getelementptr i8, ptr %ctr_cur_"); out.push_u64(n); out.push(", i64 %ctr_step_"); out.push_u64(n); out.push("\n")
+    }
 
     let rt_ssa: str = ""
     for fi in sf.field_start..(sf.field_start + sf.field_len) {
@@ -542,39 +931,87 @@ priv fn cont_emit_resume_block(
         if fld.size == 0u64 { continue }
         let fn_id: u64 = fi - sf.field_start
         out.push("  %ctr_src_"); out.push_u64(n); out.push("_"); out.push_u64(fn_id)
-        out.push(" = getelementptr inbounds i8, ptr %ctr_cur_"); out.push_u64(n); out.push(", i64 "); out.push_u64(fld.offset); out.push("\n")
+        out.push(" = getelementptr inbounds i8, ptr %ctr_cur_"); out.push_u64(n); out.push(", "); out.push(idx); out.push(" "); out.push_u64(fld.offset); out.push("\n")
         if fld.kind is FrameItemKind.ResumeTarget {
-            if resume_code_slot.ptr.len() == 0u64 || !cont_is_pow2(resume_code_slot.align) || resume_code_slot.align < 8u64 {
+            if resume_code_slot.ptr.len() == 0u64 || !cont_is_pow2(resume_code_slot.align) || resume_code_slot.align < pal {
                 fail BodyGap { reason: "missing or underaligned entry-block resume_code_slot for ResumeTarget" }
             }
             rt_ssa = "%ctr_rt_${n}_${fn_id}"
-            out.push("  "); out.push(rt_ssa); out.push(" = load ptr, ptr %ctr_src_"); out.push_u64(n); out.push("_"); out.push_u64(fn_id); out.push(", align 8\n")
-            out.push("  store ptr "); out.push(rt_ssa); out.push(", ptr "); out.push(resume_code_slot.ptr); out.push(", align 8\n")
+            out.push("  "); out.push(rt_ssa); out.push(" = load ptr, ptr %ctr_src_"); out.push_u64(n); out.push("_"); out.push_u64(fn_id); out.push(", align "); out.push_u64(pal); out.push("\n")
+            out.push("  store ptr "); out.push(rt_ssa); out.push(", ptr "); out.push(resume_code_slot.ptr); out.push(", align "); out.push_u64(pal); out.push("\n")
+        } else if fld.kind is FrameItemKind.DropFlags && drop_flags_cell.ptr.len() == 0u64 {
+            // Unpack DropFlags bits directly into each guarded `%full_<slot>`.
+            let df_k: u64 = 0u64
+            for df in layout.drop_flags {
+                if df.site_idx != site_idx { continue }
+                let su: u64 = df.slot.to_u64()
+                if su < c.f.slots.len() && c.f.slots[su].guarded {
+                    let b_u64: u64 = df.bit.to_u64()
+                    let bi: u64 = b_u64 >> 3u64
+                    let sh: u64 = b_u64 & 7u64
+                    let bp: str = "%ctr_dfp_${n}_${df_k}"
+                    let bv: str = "%ctr_dfv_${n}_${df_k}"
+                    let bs: str = "%ctr_dfs_${n}_${df_k}"
+                    let bm: str = "%ctr_dfm_${n}_${df_k}"
+                    let bf: str = "%ctr_dfb_${n}_${df_k}"
+                    out.push("  "); out.push(bp); out.push(" = getelementptr inbounds i8, ptr %ctr_src_"); out.push_u64(n); out.push("_"); out.push_u64(fn_id); out.push(", "); out.push(idx); out.push(" "); out.push_u64(bi); out.push("\n")
+                    out.push("  "); out.push(bv); out.push(" = load i8, ptr "); out.push(bp); out.push(", align 1\n")
+                    out.push("  "); out.push(bs); out.push(" = lshr i8 "); out.push(bv); out.push(", "); out.push_u64(sh); out.push("\n")
+                    out.push("  "); out.push(bm); out.push(" = and i8 "); out.push(bs); out.push(", 1\n")
+                    out.push("  "); out.push(bf); out.push(" = icmp ne i8 "); out.push(bm); out.push(", 0\n")
+                    out.push("  store i1 "); out.push(bf); out.push(", ptr %full_"); out.push_u64(su); out.push(", align 1\n")
+                }
+                df_k += 1u64
+            }
         } else {
             let dst = cont_lookup_cell(fld, reg_cells, slot_cells, drop_flags_cell)?
-            out.push("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align "); out.push_u64(dst.align)
-            out.push(" "); out.push(dst.ptr); out.push(", ptr nonnull align "); out.push_u64(fld.align)
-            out.push(" %ctr_src_"); out.push_u64(n); out.push("_"); out.push_u64(fn_id)
-            out.push(", i64 "); out.push_u64(fld.size); out.push(", i1 false)\n")
+            cont_emit_memcpy(mut out, pw, dst.align, dst.ptr, fld.align, "%ctr_src_${n}_${fn_id}", fld.size)
+            // Unconditionally live guarded slot (`drop_flag_bit == None`): mark `%full_<id>` true!
+            if fld.kind is FrameItemKind.Slot { id } && (fld.drop_flag_bit is Option.None) {
+                let su: u64 = id.to_u64()
+                if su < c.f.slots.len() && c.f.slots[su].guarded && (fld.ownership is FrameOwnershipKind.Owned || fld.ownership is FrameOwnershipKind.Linear) {
+                    out.push("  store i1 true, ptr %full_"); out.push_u64(su); out.push(", align 1\n")
+                }
+            }
         }
     }
-    out.push("  store ptr %ctr_nxt_"); out.push_u64(n); out.push(", ptr %ctr_ep_"); out.push_u64(n); out.push(", align 8\n")
+    cont_emit_store_tls_end(mut out, pw, "%ctr_nxt_${n}", "%ctr_nxt_${n}", "%ctr_ep_${n}")
 
     match reenter {
         ContReenter.DirectPark => {
             if rt_ssa.len() != 0u64 { fail BodyGap { reason: "DirectPark site must not contain ResumeTarget" } }
-            out.push("  %ctr_stp_"); out.push_u64(n); out.push(" = getelementptr i8, ptr %ctr_tp_"); out.push_u64(n); out.push(", i64 "); out.push(st_off); out.push("\n")
+            out.push("  %ctr_stp_"); out.push_u64(n); out.push(" = getelementptr i8, ptr %ctr_tp_"); out.push_u64(n); out.push(", "); out.push(idx); out.push(" "); out.push(st_off); out.push("\n")
             out.push("  store i64 "); out.push(CONT_STATE_RUNNING_IR); out.push(", ptr %ctr_stp_"); out.push_u64(n); out.push(", align 8\n")
             out.push("  br label %"); out.push(labels.ok); out.push("\n")
         },
-        ContReenter.DirectCall { callee_sym, abi, sret_ty, sret_ptr, dest, blame_ptr } => {
+        ContReenter.HostCall { ret_abi, dest, has_interrupt_take } => {
+            if rt_ssa.len() != 0u64 { fail BodyGap { reason: "HostCall site must not contain ResumeTarget" } }
+            cont_push_decl_once(mut fe, c_decl("__blood_cont_take_resume_val", CONT_DECL_TAKE_RESUME_VAL))
+            cont_push_decl_once(mut fe, c_decl("__blood_cont_is_cancelling", CONT_DECL_IS_CANCELLING))
+            out.push("  %ctr_stp_"); out.push_u64(n); out.push(" = getelementptr i8, ptr %ctr_tp_"); out.push_u64(n); out.push(", "); out.push(idx); out.push(" "); out.push(st_off); out.push("\n")
+            out.push("  %cth_can_"); out.push_u64(n); out.push(" = call i1 @__blood_cont_is_cancelling()\n")
+            out.push("  br i1 %cth_can_"); out.push_u64(n); out.push(", label %cth_do_can_"); out.push_u64(n); out.push(", label %cth_do_res_"); out.push_u64(n); out.push(", !prof !0\n")
+            out.push("cth_do_can_"); out.push_u64(n); out.push(":\n")
+            out.push("  store i64 "); out.push(CONT_STATE_INTERRUPTED_IR); out.push(", ptr %ctr_stp_"); out.push_u64(n); out.push(", align 8\n")
+            let can_tgt: str = if has_interrupt_take { labels.ok.clone() } else { labels.cancel.clone() }
+            out.push("  br label %"); out.push(can_tgt); out.push("\n")
+            out.push("cth_do_res_"); out.push_u64(n); out.push(":\n")
+            out.push("  store i64 "); out.push(CONT_STATE_RUNNING_IR); out.push(", ptr %ctr_stp_"); out.push_u64(n); out.push(", align 8\n")
+            cont_emit_host_resume_value(mut out, fe, n, pw, ret_abi, dest)?
+            out.push("  br label %"); out.push(labels.ok); out.push("\n")
+        },
+        ContReenter.DirectCall { callee_sym, abi, sret_ty, sret_ptr, dest, blame_ptr, repass_args } => {
             if rt_ssa.len() != 0u64 { fail BodyGap { reason: "DirectCall site must not contain ResumeTarget" } }
             if callee_sym.len() == 0u64 { fail BodyGap { reason: "empty callee_sym in DirectCall resume" } }
-            let arg_list: str = cont_render_zero_call_args(abi, ContCallForm.Direct, sret_ty, sret_ptr, blame_ptr, "")?
+            let arg_list: str = if repass_args.len() > 0u64 {
+                cont_render_resume_call_args(mut out, mut fe, c, m, mut memo, n, abi, ContCallForm.Direct, sret_ty, sret_ptr, blame_ptr, "", repass_args.view_of(), reg_cells, slot_cells, site_block_idx, site_inst_idx)?
+            } else {
+                cont_render_zero_call_args(abi, ContCallForm.Direct, sret_ty, sret_ptr, blame_ptr, "")?
+            }
             cont_emit_resume_call_instr(mut out, fe, n, abi, callee_sym, arg_list, dest)?
             out.push("  br label %"); out.push(labels.check); out.push("\n")
         },
-        ContReenter.IndirectCall { target, abi, sret_ty, sret_ptr, dest, blame_ptr } => {
+        ContReenter.IndirectCall { target, abi, sret_ty, sret_ptr, dest, blame_ptr, repass_args } => {
             let (fn_ssa, env_ir): (str, str) = match target {
                 ContIndirectTarget.ResumeTargetSlot => {
                     if rt_ssa.len() == 0u64 { fail BodyGap { reason: "ResumeTargetSlot mode requires a ResumeTarget field" } }
@@ -583,25 +1020,29 @@ priv fn cont_emit_resume_block(
                 ContIndirectTarget.SpilledFnReg { callee_reg } => {
                     if rt_ssa.len() != 0u64 { fail BodyGap { reason: "SpilledFnReg site must not also carry ResumeTarget" } }
                     if !cont_site_has_spilled_fn(m, c, layout, sf, callee_reg) {
-                        fail BodyGap { reason: "SpilledFnReg callee_reg is not a restored 16-byte BirTypeNode.Fn field" }
+                        fail BodyGap { reason: "SpilledFnReg callee_reg is not a restored BirTypeNode.Fn field" }
                     }
                     let cu: u64 = callee_reg.to_u64()
-                    if cu >= reg_cells.len() || reg_cells[cu].ptr.len() == 0u64 || reg_cells[cu].align < 8u64 {
+                    if cu >= reg_cells.len() || reg_cells[cu].ptr.len() == 0u64 || reg_cells[cu].align < pal {
                         fail BodyGap { reason: "missing or underaligned callee_reg cell for SpilledFnReg" }
                     }
                     let fn_nm: str = "%ctr_fn_$n"
                     let ep_nm: str = "%ctr_envp_$n"
                     let ev_nm: str = "%ctr_env_$n"
-                    out.push("  "); out.push(fn_nm); out.push(" = load ptr, ptr "); out.push(reg_cells[cu].ptr); out.push(", align 8\n")
-                    out.push("  "); out.push(ep_nm); out.push(" = getelementptr inbounds i8, ptr "); out.push(reg_cells[cu].ptr); out.push(", i64 8\n")
-                    out.push("  "); out.push(ev_nm); out.push(" = load ptr, ptr "); out.push(ep_nm); out.push(", align 8\n")
+                    out.push("  "); out.push(fn_nm); out.push(" = load ptr, ptr "); out.push(reg_cells[cu].ptr); out.push(", align "); out.push_u64(pal); out.push("\n")
+                    out.push("  "); out.push(ep_nm); out.push(" = getelementptr inbounds i8, ptr "); out.push(reg_cells[cu].ptr); out.push(", "); out.push(idx); out.push(" "); out.push_u64(pal); out.push("\n")
+                    out.push("  "); out.push(ev_nm); out.push(" = load ptr, ptr "); out.push(ep_nm); out.push(", align "); out.push_u64(pal); out.push("\n")
                     (fn_nm, ev_nm)
                 },
             }
             out.push("  %ctr_fn_ok_"); out.push_u64(n); out.push(" = icmp ne ptr "); out.push(fn_ssa); out.push(", null\n")
             out.push("  br i1 %ctr_fn_ok_"); out.push_u64(n); out.push(", label %ctr_ic_"); out.push_u64(n); out.push(", label %ctr_bad_"); out.push_u64(n); out.push(", !prof !1\n")
             out.push("ctr_ic_"); out.push_u64(n); out.push(":\n")
-            let arg_list: str = cont_render_zero_call_args(abi, ContCallForm.Indirect, sret_ty, sret_ptr, blame_ptr, env_ir)?
+            let arg_list: str = if repass_args.len() > 0u64 {
+                cont_render_resume_call_args(mut out, mut fe, c, m, mut memo, n, abi, ContCallForm.Indirect, sret_ty, sret_ptr, blame_ptr, env_ir, repass_args.view_of(), reg_cells, slot_cells, site_block_idx, site_inst_idx)?
+            } else {
+                cont_render_zero_call_args(abi, ContCallForm.Indirect, sret_ty, sret_ptr, blame_ptr, env_ir)?
+            }
             cont_emit_resume_call_instr(mut out, fe, n, abi, fn_ssa, arg_list, dest)?
             out.push("  br label %"); out.push(labels.check); out.push("\n")
             out.push("ctr_bad_"); out.push_u64(n); out.push(":\n")

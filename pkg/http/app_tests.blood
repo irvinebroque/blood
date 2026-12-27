@@ -638,3 +638,134 @@ test "app: path-first 405 Allow and raw %2F/%2f rejection through call" {
         assert q.status == 200u16 && q.body == Body.Text("user:42")
     }
 }
+
+test "app: method_from_bytes, Request.from_parts parity with from_wire, and Response.normalize" {
+    assert method_from_bytes(b"GET") == .Some(Method.Get)
+    assert method_from_bytes(b"HEAD") == .Some(Method.Head)
+    assert method_from_bytes(b"POST") == .Some(Method.Post)
+    assert method_from_bytes(b"PUT") == .Some(Method.Put)
+    assert method_from_bytes(b"DELETE") == .Some(Method.Delete)
+    assert method_from_bytes(b"PATCH") == .Some(Method.Patch)
+    assert method_from_bytes(b"OPTIONS") == .Some(Method.Options)
+    assert method_from_bytes(b"CONNECT") == .Some(Method.Connect)
+    assert method_from_bytes(b"TRACE") == .Some(Method.Trace)
+    assert method_from_bytes(b"QUERY") == .Some(Method.Query)
+    assert method_from_bytes(b"get") is .None
+    assert method_from_bytes(b"GET ") is .None
+    assert method_from_bytes(b"") is .None
+
+    provide { HelloApp } {
+        let ok_flow: bool = try {
+            let router: Router = compile_app()?
+
+            // Reuse one rx buffer across structured requests, matching wire dispatch semantics.
+            let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+            let req1: Request = Request.from_parts_into(
+                Method.Get,
+                b"/orgs/blood/repos/core?sort=stars&dir=desc",
+                [("Host", "example.test"), ("Authorization", "Bearer tok_123")],
+                b"",
+                move rx,
+            )?
+            assert req1.header("host") == .Some("example.test")
+            assert req1.bearer() == .Some("tok_123")
+            let r1: Response = dispatch(router, mut req1)
+            assert r1.status == 200u16 && r1.body == Body.Text("blood/core?sort=stars&dir=desc|/orgs/blood/repos/core")
+            assert req1.route_pattern() == .Some("/orgs/{org}/repos/{repo}")
+
+            // Reclaim rx and dispatch a JSON POST request without any HTTP/1.1 wire parsing.
+            let reused: std.bytes.Bytes = req1.into_rx()
+            let req2: Request = Request.from_parts_into(
+                Method.Post,
+                b"/echo",
+                [("Host", "example.test"), ("Content-Type", "application/json")],
+                b"{\"name\":\"wasm\",\"count\":7}",
+                move reused,
+            )?
+            let r2: Response = dispatch(router, mut req2)
+            assert r2.status == 200u16 && r2.content_type == "application/json"
+            assert r2.body == Body.Text("{\"name\":\"wasm\",\"count\":7}")
+            true
+        } catch {
+            Rejected { .. } => false,
+            err => { let _ = std.text.show(err); false },
+        }
+        assert ok_flow
+
+        // Negative controls: empty target, whitespace in target, invalid header, TRACE with body.
+        let bad_empty: bool = try { let _ = Request.from_parts(Method.Get, b"", [], b"")?; false } catch { Rejected { status, .. } => status == 400u16 }
+        let bad_space: bool = try { let _ = Request.from_parts(Method.Get, b"/bad path", [], b"")?; false } catch { Rejected { status, .. } => status == 400u16 }
+        let bad_hdr: bool = try { let _ = Request.from_parts(Method.Get, b"/hello", [("Bad\r\nName", "x")], b"")?; false } catch { Rejected { status, .. } => status == 400u16 }
+        let bad_trace: bool = try { let _ = Request.from_parts(Method.Trace, b"/trace", [], b"body")?; false } catch { Rejected { status, .. } => status == 400u16 }
+        assert bad_empty && bad_space && bad_hdr && bad_trace
+    }
+
+    // Response.normalize parity with write_response across Full, HeadOnly, 204, forbidden headers, and SizedEmpty mismatch.
+    let raw_ok: Response = Response {
+        status: 200u16,
+        content_type: "",
+        headers: "X-One:  alpha \r\nTransfer-Encoding: chunked\r\nContent-Length: 999\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n",
+        body: Body.Text("hello"),
+    }
+    let norm_full: NormalizedResponse = raw_ok.normalize(BodyMode.Full)
+    assert norm_full.status == 200u16
+    assert norm_full.content_type == "text/plain; charset=utf-8"
+    assert norm_full.content_length == .Some(5u64)
+    assert norm_full.body == Body.Text("hello")
+    assert norm_full.headers == [("X-One", "alpha"), ("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")]
+
+    let norm_head: NormalizedResponse = Response.ok("hello").normalize(BodyMode.HeadOnly)
+    assert norm_head.status == 200u16
+    assert norm_head.content_length == .Some(5u64)
+    assert norm_head.body == Body.Empty
+
+    let norm_204: NormalizedResponse = Response {
+        status: 204u16,
+        content_type: "",
+        headers: "X-Tag: ok\r\n",
+        body: Body.Text("ignored"),
+    }.normalize(BodyMode.Full)
+    assert norm_204.status == 204u16
+    assert norm_204.content_type == ""
+    assert norm_204.content_length is .None
+    assert norm_204.body == Body.Empty
+    assert norm_204.headers == [("X-Tag", "ok")]
+
+    let norm_mismatch: NormalizedResponse = Response {
+        status: 200u16,
+        content_type: "text/plain",
+        headers: "X-Leak: nope\r\n",
+        body: Body.SizedEmpty(42u64),
+    }.normalize(BodyMode.Full)
+    assert norm_mismatch.status == 500u16
+    assert norm_mismatch.content_type == ""
+    assert norm_mismatch.content_length == .Some(0u64)
+    assert norm_mismatch.headers.len() == 0u64
+    assert norm_mismatch.body == Body.Empty
+
+    // match_request + Request.set_body allow borrowing a cached Router synchronously and releasing it
+    // before streaming/suspending body preparation or App.handle dispatch.
+    provide { HelloApp } {
+        let matched_ok: bool = try {
+            let router: Router = compile_app()?
+            let req: Request = Request.from_parts(Method.Post, b"/echo", [("Content-Type", "application/json")], b"")?
+            let pol: Option<PolicySummary> = match_request(router, mut req)
+            assert pol is .Some
+            assert req.route_id() != NO_ROUTE
+            assert req.route_pattern() == .Some("/echo")
+            assert req.body_bytes().len() == 0u64
+            req.set_body(b"{\"name\":\"streamed\",\"count\":9}")?
+            assert req.body_bytes() == b"{\"name\":\"streamed\",\"count\":9}"
+            let resp: Response = App.handle(mut req)
+            assert resp.status == 200u16 && resp.body == Body.Text("{\"name\":\"streamed\",\"count\":9}")
+            // Unmatched route records 405 + Allow without failing match_request.
+            let bad_m: Request = Request.from_parts(Method.Delete, b"/hello", [], b"")?
+            assert match_request(router, mut bad_m) is .None
+            assert match unmatched_response(bad_m) { .Some(r) => r.status == 405u16, .None => false }
+            true
+        } catch {
+            _ => false,
+        }
+        assert matched_ok
+    }
+}

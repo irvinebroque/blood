@@ -360,7 +360,7 @@ priv fn emit_fn_shards_from_units_core(table: EmitFrozenTable, move label_by_id:
         let out: Vec<CachedFnRow> = Vec.with_capacity(n_units)
         for i in 0..n_units {
             let fu = units[i]
-            out.push(CachedFnRow { memo: fu.content, unit_id: fu.id, fname: fu.fname.clone(), uhash: stamps[i], counted: fu.counted, bucket: buckets[i], uses_arena_cone: fu.uses_arena_cone, uses_frame_cone: fu.uses_frame_cone, elide_heap_deadline: fu.elide_heap_deadline })
+            out.push(CachedFnRow { memo: fu.content, unit_id: fu.id, fname: fu.fname.clone(), uhash: stamps[i], counted: fu.counted, bucket: buckets[i], uses_arena_cone: fu.uses_arena_cone, uses_frame_cone: fu.uses_frame_cone, elide_heap_deadline: fu.elide_heap_deadline, may_suspend: fu.may_suspend, suspend_indirect: fu.suspend_indirect })
         }
         out
     } else { [] }
@@ -445,7 +445,10 @@ priv fn emit_build_fn_shards(move prog: blood.query.ClosedBundle, move all_refs:
                 step_impure: flags.step_impure.contains(uid),
                 uses_arena_cone: flags.arena_cone.contains(uid),
                 uses_frame_cone: flags.frame_cone.contains(uid),
-                elide_heap_deadline: elide_heap, content_digest: cu.content_digest,
+                elide_heap_deadline: elide_heap,
+                may_suspend: flags.suspend_cone.contains(uid),
+                suspend_indirect: flags.suspend_indirect,
+                content_digest: cu.content_digest,
             },
         )
         if fn_units.len() == before { fail EmitFault.DuplicateUnit { name: emit_unit_file_name(uid) } }
@@ -473,6 +476,8 @@ pub struct CachedFnRow {
     uses_arena_cone: bool = true
     uses_frame_cone: bool = true
     elide_heap_deadline: bool = false
+    may_suspend: bool = false
+    suspend_indirect: bool = false
 }
 
 priv fn emit_fn_shard_pack_member(
@@ -483,12 +488,15 @@ priv fn emit_fn_shard_pack_member(
     uses_arena_cone: bool,
     uses_frame_cone: bool,
     elide_heap_deadline: bool,
+    may_suspend: bool = false,
+    suspend_indirect: bool = false,
 ) {
     bind.Pack.pack(fname, mut sbuf.items); bind.Pack.pack(uhash, mut sbuf.items)
     sbuf.push(if counted { 1u8 } else { 0u8 })
     sbuf.push(if uses_arena_cone { 1u8 } else { 0u8 })
     sbuf.push(if uses_frame_cone { 1u8 } else { 0u8 })
     sbuf.push(if elide_heap_deadline { 1u8 } else { 0u8 })
+    if may_suspend { sbuf.push(if suspend_indirect { 2u8 } else { 1u8 }) }
 }
 
 priv fn emit_fn_shard_spec_buf(ctx_digest: blood.Hash, bucket: ShardBucket, n: u64) -> Vec<u8> {
@@ -513,7 +521,7 @@ fn emit_fn_shard_spec_digest(ctx_digest: blood.Hash, bucket: ShardBucket, rows: 
         let r = rows[idx[k]]
         if k + 1u64 < n && r.fname == rows[idx[k + 1u64]].fname { continue }
         members.push(blood.query.CloseNode.Inst { memo: r.memo })
-        emit_fn_shard_pack_member(mut sbuf, r.fname, r.uhash, r.counted, r.uses_arena_cone, r.uses_frame_cone, r.elide_heap_deadline)
+        emit_fn_shard_pack_member(mut sbuf, r.fname, r.uhash, r.counted, r.uses_arena_cone, r.uses_frame_cone, r.elide_heap_deadline, r.may_suspend, r.suspend_indirect)
     }
     (blood.digest("b2.shard.fn.v6", sbuf.view_of()), members)
 }
@@ -540,7 +548,7 @@ priv fn emit_fn_shard_spec_digest_units(
         let u = units[ui]
         if k + 1u64 < n && u.fname == units[idxs[pos[k + 1u64]]].fname { continue }
         members.push(blood.query.CloseNode.Inst { memo: u.content })
-        emit_fn_shard_pack_member(mut sbuf, u.fname, stamps[ui], u.counted, u.uses_arena_cone, u.uses_frame_cone, u.elide_heap_deadline)
+        emit_fn_shard_pack_member(mut sbuf, u.fname, stamps[ui], u.counted, u.uses_arena_cone, u.uses_frame_cone, u.elide_heap_deadline, u.may_suspend, u.suspend_indirect)
     }
     (blood.digest("b2.shard.fn.v6", sbuf.view_of()), members)
 }
@@ -970,7 +978,7 @@ priv fn emit_finish_direct_input_core(move prog: blood.query.ClosedBundle, const
     let table = emit_build_frozen_table(
         prog, move consts, const_by_hash, simd_isa, move target_attrs, emitter.clone(),
         move rt_bindings, move rt_callees, move rt_failures, move nominals, move nom_label_rows,
-        move labels, apple_objc, flags.step_impure, drain_cache, mut cache,
+        move labels, apple_objc, flags.step_impure, drain_cache, mut cache, flags.suspend_cone,
     )?
     let const_units = Map.new<u8, Vec<EmittedUnit>>()
     if is_lib { const_units.insert(EMIT_LIBRARY_META_BUCKET, [entry_unit.clone()]) }

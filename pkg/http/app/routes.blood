@@ -1205,6 +1205,117 @@ priv fn needs_default_content_type(status: u16, body: Body) -> bool {
 /// closed with `500 Internal Server Error` and `Content-Length: 0` before writing any bytes of `a`
 /// (preserving any earlier bytes in `tx`). A `1xx`, `204` or `304` answer has neither: no
 /// `Content-Length` and no body (RFC 9110 §6.4.1, §15.3.5, §15.4.5).
+/// Normalized structured HTTP response produced by [[Response.normalize]] for hosts that speak
+/// HTTP natively (such as Cloudflare Workers, HTTP/2, or HTTP/3) without HTTP/1.1 wire framing.
+///
+/// Mirrors [[write_response]]'s RFC 9110 normalization: invalid statuses clamp to `500`,
+/// non-zero `Body.SizedEmpty` under `BodyMode.Full` fails closed to `500`, `1xx`/`204`/`304` and
+/// `BodyMode.HeadOnly` suppress the body (while preserving `content_length` for `HEAD`),
+/// `content_type` carries the validated/default media type (empty when omitted), and `headers`
+/// holds sanitized `(name, value)` pairs excluding framing and hop-by-hop headers.
+pub struct NormalizedResponse {
+    pub status: u16,
+    pub content_type: str,
+    pub content_length: Option<u64>,
+    pub headers: Vec<(str, str)>,
+    pub body: Body,
+}
+
+priv fn effective_content_type(status: u16, content_type: str, default_ct: bool) -> view str from { content_type } {
+    if content_type.len == 0 {
+        if default_ct { "text/plain; charset=utf-8" } else { "" }
+    } else if content_type == "text/plain; charset=utf-8"
+        || content_type == "text/plain"
+        || content_type == "application/json"
+        || content_type == "application/octet-stream"
+    {
+        content_type[..]
+    } else if http.field_value_end(content_type, 0, content_type.len) == content_type.len {
+        let emit_ct: bool = if status == 304u16 {
+            let v0: u64 = 0
+            let v1: u64 = 0
+            trim_ows(content_type, 0, content_type.len, mut v0, mut v1)
+            v0 < v1
+        } else {
+            true
+        }
+        if emit_ct { content_type[..] } else { "" }
+    } else if default_ct {
+        "text/plain; charset=utf-8"
+    } else {
+        ""
+    }
+}
+
+/// Extracts sanitized `(name, value)` pairs from CRLF-terminated `lines`, applying the exact same
+/// line-validation and forbidden-header filter as [[write_header_lines]].
+@overflow(wrap)
+priv fn collect_sanitized_headers(lines: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    let lb: [u8] = lines
+    let len: u64 = lb.len
+    let at: u64 = 0u64
+    while at < len {
+        let colon: u64 = scan_nibble_not_32(lb, at, len, TCHAR_LOW32, TCHAR_HIGH32, TCHAR_LOW, TCHAR_HIGH)
+        if colon > at && colon < len && lb[colon] == 58u8 {
+            let eol: u64 = scan_field_value_inner(lb, colon + 1u64, len)
+            if eol + 1u64 < len && lb[eol] == 13u8 && lb[eol + 1u64] == 10u8 {
+                let nlen: u64 = colon - at
+                let drop: bool = (nlen == 7u64 || nlen == 10u64 || nlen == 12u64 || nlen == 14u64 || nlen == 17u64)
+                    && forbidden_response_header(lines, at, colon)
+                if !drop {
+                    let v0: u64 = 0u64
+                    let v1: u64 = 0u64
+                    trim_ows(lines, colon + 1u64, eol, mut v0, mut v1)
+                    out.push((lines[at..colon].clone(), lines[v0..v1].clone()))
+                }
+                at = eol + 2u64
+                continue
+            }
+        }
+        let eol: u64 = http.line_end_of(lb, at, len)
+        if eol == len { break }
+        at = eol + 2u64
+    }
+    out
+}
+
+/// Normalizes `a` into a structured [[NormalizedResponse]] matching [[write_response]]'s exact
+/// status, header sanitization, `Content-Type` defaulting, and body suppression rules without
+/// serializing HTTP/1.1 wire bytes.
+pub fn Response.normalize(move a: Response, body: BodyMode) -> NormalizedResponse {
+    let Response { status: raw_status, content_type, headers, body: payload } = move a
+    let status: u16 = valid_status(raw_status)
+    let send_body: bool = body is BodyMode.Full
+    let has_repr: bool = has_representation(status)
+    let mismatch: bool = send_body && has_repr && (match payload {
+        .SizedEmpty(n) => n > 0u64,
+        _ => false,
+    })
+    if mismatch {
+        return NormalizedResponse {
+            status: 500u16,
+            content_type: "",
+            content_length: .Some(0u64),
+            headers: Vec.new(),
+            body: Body.Empty,
+        }
+    }
+    let default_ct: bool = needs_default_content_type(status, payload)
+    let eff_ct: str = effective_content_type(status, content_type, default_ct).to_owned()
+    let clean_headers: Vec<(str, str)> = if headers.len > 0 { collect_sanitized_headers(headers) } else { Vec.new() }
+    let declared_len: u64 = payload.len()
+    let out_cl: Option<u64> = if has_repr { .Some(declared_len) } else { .None }
+    let out_body: Body = if send_body && has_repr { move payload } else { Body.Empty }
+    NormalizedResponse {
+        status,
+        content_type: eff_ct,
+        content_length: out_cl,
+        headers: clean_headers,
+        body: out_body,
+    }
+}
+
 pub fn write_response(mut tx: std.bytes.Bytes, move a: Response, date: [u8], close: bool, body: BodyMode) {
     write_response_conn(mut tx, move a, date, if close { .Close } else { .Omit }, body)
 }

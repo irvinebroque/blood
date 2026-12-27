@@ -56,6 +56,37 @@ pub fn http.method_name(m: http.Method) -> str {
     m.name()
 }
 
+/// Parses an exact HTTP method token (`GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `PATCH`,
+/// `OPTIONS`, `CONNECT`, `TRACE`, `QUERY`) with zero heap allocation, or `None` for any other
+/// spelling.
+pub fn http.method_from_bytes(raw: [u8]) -> Option<http.Method> {
+    match raw.len() {
+        3u64 => {
+            if std.bytes.eq(raw, b"GET") { .Some(.Get) }
+            else if std.bytes.eq(raw, b"PUT") { .Some(.Put) }
+            else { .None }
+        },
+        4u64 => {
+            if std.bytes.eq(raw, b"POST") { .Some(.Post) }
+            else if std.bytes.eq(raw, b"HEAD") { .Some(.Head) }
+            else { .None }
+        },
+        5u64 => {
+            if std.bytes.eq(raw, b"PATCH") { .Some(.Patch) }
+            else if std.bytes.eq(raw, b"TRACE") { .Some(.Trace) }
+            else if std.bytes.eq(raw, b"QUERY") { .Some(.Query) }
+            else { .None }
+        },
+        6u64 => if std.bytes.eq(raw, b"DELETE") { .Some(.Delete) } else { .None },
+        7u64 => {
+            if std.bytes.eq(raw, b"OPTIONS") { .Some(.Options) }
+            else if std.bytes.eq(raw, b"CONNECT") { .Some(.Connect) }
+            else { .None }
+        },
+        _ => .None,
+    }
+}
+
 /// Why a request was refused: `status` is the response to send before closing the connection
 /// (`400` malformed or ambiguous framing, `413` body over the limit, `414` target too long, `431` fields too large,
 /// `417` unknown expectation, `501` unknown method or unsupported transfer coding, `505` not

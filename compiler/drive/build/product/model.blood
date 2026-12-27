@@ -333,7 +333,7 @@ fn build_product_file(dir: str, slot: blood_core.ContentDigest) -> CheckoutFile 
 /// (`compiler/emit/*`, `compiler/runner/*` and `CcIdentity`) is folded here explicitly
 /// beside `emitter`: an emitter edit misses every finished artifact.
 fn build_product_base(disk: blood.drive_core.Disk, inv: CliInvocation, root: str, lib: QueryStd, identity: blood.emit.BinaryIdentity, request: blood.query.QueryRequest) -> Option<(blood_core.ContentDigest, blood_core.ContentDigest)> needs { std.os.Libc } {
-    let .Build { entry, out, dev, target, kind, symbols, strip_blame, no_fallback, emit_ir: false, emit_header, state_type: .None, rt_prefix, sanitizer, lto, pgo, opt } = inv.cmd else { return .None }
+    let .Build { entry, out, dev, target, kind, symbols, strip_blame, no_fallback, emit_ir: false, emit_header, state_type: .None, rt_prefix, sanitizer, lto, pgo, opt, wasm_memory, wasm_stack_size } = inv.cmd else { return .None }
     if !build_product_kind_ok(kind) { return .None }
     if inv.read_only_store || request.mode is .Cold || !request.ban.permits(request.ban, request.domains.check.space) { return .None }
     let host = blood.drive_core.host_target_triple()
@@ -384,6 +384,13 @@ fn build_product_base(disk: blood.drive_core.Disk, inv: CliInvocation, root: str
     // 0xFF, and `--symbols`'s 0xFE (omitted when false so existing slots stay byte-identical).
     if strip_blame {
         bind.Pack.pack(0xFDu8, mut slot_bytes.items)
+    }
+    if wasm_memory is blood.drive_core.WasmMemoryMode.Import {
+        bind.Pack.pack(0xFBu8, mut slot_bytes.items)
+    }
+    if wasm_stack_size is Option.Some(sz) {
+        bind.Pack.pack(0xFAu8, mut slot_bytes.items)
+        bind.Pack.pack(sz, mut slot_bytes.items)
     }
     // Append `--no-fallback` behind a 0xFC sentinel outside Sanitizer's 0..=3 tags and prior
     // sentinels (omitted when false so existing build slots stay byte-identical; keeps an LLVM

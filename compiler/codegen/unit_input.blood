@@ -127,7 +127,7 @@ pub struct UnitFnSyms {
 /// non-`@inline(never)`, non-`@target_feature` helper (`body_switch_arm_inline`) eligible for
 /// call-site `alwaysinline` inside arms of a large `Switch` (`>= SWITCH_COLD_ARMS_MIN` cases).
 @derive(bind.Pack)
-pub struct UnitCallee { def: u32, syms: UnitFnSyms, params: Vec<BirFnParam>, return_type: u32, fails: Option<BirEnumDef>, caller_site: bool, clean_buf_params: u64 = 0, body_nocapture: bool = false, cold: bool = false, memory: FnMemory = FnMemory.Impure, willreturn: bool = false, with_capacity_empty: bool = false, switch_arm_inline: bool = false }
+pub struct UnitCallee { def: u32, syms: UnitFnSyms, params: Vec<BirFnParam>, return_type: u32, fails: Option<BirEnumDef>, caller_site: bool, clean_buf_params: u64 = 0, body_nocapture: bool = false, cold: bool = false, memory: FnMemory = FnMemory.Impure, willreturn: bool = false, with_capacity_empty: bool = false, switch_arm_inline: bool = false, may_suspend: bool = false }
 @derive(bind.Pack)
 pub struct UnitBakedBuf { fields: Vec<u64>, len: u64 }
 /// A function shard has no constant pool. Only a successfully packed array or struct
@@ -208,6 +208,12 @@ pub struct UnitInput {
     pub quotes: Vec<UnitQuote> = [],
     /// Optional shard-level `PCLMULQDQ` twin plan for x86-64 probe targets.
     pub clmul: ClmulUnitPlan = ClmulUnitPlan {},
+    /// Whether this unit sits in the closed-world `suspend_cone` (reaches a `@suspend` host op or
+    /// `Park.Wait` directly or transitively) and must be continuation-split on Wasm32.
+    pub may_suspend: bool = false,
+    /// Whether any address-taken closure (`make_fn_targets`) in the bundle is in `suspend_cone`
+    /// (so `BirOp.CallFn` sites inside suspending units must be treated as potential suspend points).
+    pub suspend_indirect: bool = false,
 }
 pub fn unit_locate_mode(input: UnitInput) -> LocateMode {
     match input.locate { LocateMode.Off => if input.located { LocateMode.Lines } else { LocateMode.Off }, m => m }

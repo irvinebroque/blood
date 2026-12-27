@@ -547,3 +547,82 @@ test "suspends: arena depth cap overflow, def summaries, duplicate def first-win
     assert suspend_analysis_get(a_wired, c_wired_direct) == Option.Some(true)
     assert suspend_analysis_get(a_wired, c_wired_chain) == Option.Some(true)
 }
+
+test "suspend_analysis: park_suspends=false ignores Park and def lock/try-lock barriers enforce MutexHeld" {
+    let w = empty_wire()
+    let m = w.module
+    m.types = [.Unit, .Bool, .Scalar { scalar: .U64 }, .Tuple { items: [1, 2] }]
+    let d_acq = spush_ref(mut m, symbol_hash(public_symbol("demo.lock_acq")))
+    let d_try = spush_ref(mut m, symbol_hash(public_symbol("demo.lock_try")))
+    let d_rel = spush_ref(mut m, symbol_hash(public_symbol("demo.lock_rel")))
+    let d_host = spush_ref(mut m, symbol_hash(public_symbol("demo.host_susp")))
+    let d_park_fn = spush_ref(mut m, symbol_hash(public_symbol("demo.park_fn")))
+    let d_held = spush_ref(mut m, symbol_hash(public_symbol("demo.held_susp")))
+    let d_try_ok = spush_ref(mut m, symbol_hash(public_symbol("demo.try_ok")))
+    let d_try_bad = spush_ref(mut m, symbol_hash(public_symbol("demo.try_bad")))
+
+    // Park ignored when park_suspends == false.
+    m.functions.push(sfn(d_park_fn, [sret(0u32, [spark_wait()])]))
+    // Unconditional lock held across suspending call -> MutexHeld violation.
+    m.functions.push(sfn(d_held, [sret(0u32, [
+        si(BirOp.Call { dst: 0u32, callee: d_acq, args: [] }),
+        si(BirOp.Call { dst: 1u32, callee: d_host, args: [] }),
+        si(BirOp.Call { dst: 2u32, callee: d_rel, args: [] }),
+    ])]))
+
+    // Conditional try-lock carried across an unconditional Jump into a Branch:
+    // bb0: r0 = d_try(); r1 = ExtractField(r0, 0); StorePlace(slot0, r1); Jump bb1
+    // bb1: r2 = LoadPlace(slot0); r3 = BoolNot(r2); Branch(r3, bb2 [!won], bb3 [won])
+    // bb2: Jump bb4 (no lock held)
+    // bb3: Call d_rel; Jump bb4
+    // bb4: Call d_host; Return (lock released on both branches -> clean!)
+    let b0 = BirBlock {
+        id: 0u32, label: "b0",
+        insts: [
+            si(BirOp.Call { dst: 0u32, callee: d_try, args: [] }),
+            si(BirOp.ExtractField { dst: 1u32, base_ty: 3u32, base: 0u32, field_idx: 0u64 }),
+            si(BirOp.StorePlace { place: BirPlace { root: 0u32, projections: [] }, src: 1u32 }),
+        ],
+        term: BirTerminator.Jump { target: 1u32 }, loop_origin: Option.None,
+    }
+    let b1 = BirBlock {
+        id: 1u32, label: "b1",
+        insts: [
+            si(BirOp.LoadPlace { dst: 2u32, place: BirPlace { root: 0u32, projections: [] } }),
+            si(BirOp.Unary { dst: 3u32, ty: 1u32, op: BirUnaryOp.BoolNot, src: 2u32 }),
+        ],
+        term: BirTerminator.Branch { cond: 3u32, then_bb: 2u32, else_bb: 3u32, weights: Option.None }, loop_origin: Option.None,
+    }
+    let b2 = BirBlock { id: 2u32, label: "b2", insts: [], term: BirTerminator.Jump { target: 4u32 }, loop_origin: Option.None }
+    let b3_ok = BirBlock {
+        id: 3u32, label: "b3",
+        insts: [si(BirOp.Call { dst: 4u32, callee: d_rel, args: [] })],
+        term: BirTerminator.Jump { target: 4u32 }, loop_origin: Option.None,
+    }
+    let b3_bad = BirBlock {
+        id: 3u32, label: "b3",
+        insts: [
+            si(BirOp.Call { dst: 4u32, callee: d_host, args: [] }),
+            si(BirOp.Call { dst: 5u32, callee: d_rel, args: [] }),
+        ],
+        term: BirTerminator.Jump { target: 4u32 }, loop_origin: Option.None,
+    }
+    let b4_ok = sret(4u32, [si(BirOp.Call { dst: 5u32, callee: d_host, args: [] })])
+    let b4_bad = sret(4u32, [])
+    m.functions.push(sfn(d_try_ok, [b0.clone(), b1.clone(), b2.clone(), b3_ok, b4_ok]))
+    m.functions.push(sfn(d_try_bad, [b0, b1, b2, b3_bad, b4_bad]))
+
+    let cfg = SuspendConfig { unknown_extern_suspends: false, park_suspends: false }
+    cfg.def_leaf.insert(d_host)
+    cfg.def_lock_acquire.insert(d_acq)
+    cfg.def_try_lock_acquire.insert(d_try)
+    cfg.def_lock_release.insert(d_rel)
+    let a = suspend_analysis_run(m, cfg)
+    assert suspend_analysis_get(a, d_park_fn) == Option.Some(false)
+    assert suspend_analysis_get(a, d_held) == Option.Some(true)
+    assert suspend_analysis_get(a, d_try_ok) == Option.Some(true)
+    assert suspend_analysis_get(a, d_try_bad) == Option.Some(true)
+    assert a.violations.len() == 2u64
+    assert a.violations[0u64].fn_def == d_held && a.violations[0u64].kind == SuspendBarrierKind.MutexHeld
+    assert a.violations[1u64].fn_def == d_try_bad && a.violations[1u64].kind == SuspendBarrierKind.MutexHeld
+}

@@ -4,13 +4,13 @@
 /// zero-alloc fast-path round-trip against a matching `blood_rt_cont_scratch_reserve` harness.
 namespace compiler;
 
-priv fn cst_emit_one(
+priv fn cst_emit_one_with_traps(
     m: BirModule,
     target: LlvmTarget,
     f_in: BirFunction,
     key_id: u64,
     move req: Option<ContSplitRequest>,
-) -> IrFnDef fails { BodyGap } {
+) -> (IrFnDef, Vec<EmitRow>) fails { BodyGap } {
     let f = f_in.clone()
     let memo = emit_memo_for(m, target)
     let abi = for_function(m, mut memo.abi, f)
@@ -18,6 +18,8 @@ priv fn cst_emit_one(
     let own = match move f.counted { Option.Some(value) => value, Option.None => fail BodyGap { reason: "missing ownership" } }
     f.counted = Option<FnOwnership>.None
     let e = Emit { memo, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+    e.md.mode = LocateMode.Strip
+    e.traps.strip_blame = true
     let run = FnEmit {
         ctx: FnCtx { f: move f, target, abi, ownership: move own, strings: static_strings() },
         key: tsym(key_id),
@@ -26,7 +28,19 @@ priv fn cst_emit_one(
         scan: check_scan(),
         cont_req: move req,
     }
-    emit_function(mut e, mut run, m)?
+    let def = emit_function(mut e, mut run, m)?
+    (def, e.traps.sites)
+}
+
+priv fn cst_emit_one(
+    m: BirModule,
+    target: LlvmTarget,
+    f_in: BirFunction,
+    key_id: u64,
+    move req: Option<ContSplitRequest>,
+) -> IrFnDef fails { BodyGap } {
+    let (def, _) = cst_emit_one_with_traps(m, target, f_in, key_id, move req)?
+    def
 }
 
 priv fn cst_render_fn(def: IrFnDef, ret_ty: str, params: str) -> str {
@@ -201,7 +215,7 @@ test "cont_split: cont_req=None is untouched; 2-frame outer->inner->leaf_park su
     }
 }
 
-test "cont_split: rejects DirectPark, guarded lexical slots, and preserves earlier Unit SSA across suspend" {
+test "cont_split: supports DirectPark, guarded lexical slots, and preserves earlier Unit SSA across suspend" {
     let w = empty_wire()
     let m = w.module
     let t_u32: u32 = 0u32; m.types.push(BirTypeNode.Scalar { scalar: BirScalar.U32 })
@@ -235,12 +249,296 @@ test "cont_split: rejects DirectPark, guarded lexical slots, and preserves earli
     let memo_a = abi_memo(m)
     let cfg = FrameLayoutConfig {}
     cfg.clean_return_defs.insert(d_leaf)
-    assert cont_prepare_split(m, mut memo_a, f_pk, [SuspendCallSite { fn_def: d_pk, block_id: 0u32, inst_idx: 2u32 }], cfg) is Option.None
-    assert cont_prepare_split(m, mut memo_a, f_gd, [SuspendCallSite { fn_def: d_gd, block_id: 0u32, inst_idx: 0u32 }], cfg) is Option.None
+    let (target, _) = clt_host_target()
+    let Option.Some((pk_dem, pk_req)) = cont_prepare_split(m, mut memo_a, f_pk, [SuspendCallSite { fn_def: d_pk, block_id: 0u32, inst_idx: 2u32 }], cfg) else {
+        assert false; return ()
+    }
+    let def_pk = cst_emit_one(m, target, pk_dem, 0x9102u64, Option.Some(pk_req))?
+    assert def_pk.body.contains("cont_save_1:") && def_pk.body.contains("cont_resume_1:")
+
+    let Option.Some((gd_dem, gd_req)) = cont_prepare_split(m, mut memo_a, f_gd, [SuspendCallSite { fn_def: d_gd, block_id: 0u32, inst_idx: 0u32 }], cfg) else {
+        assert false; return ()
+    }
+    let def_gd = cst_emit_one(m, target, gd_dem, 0x9103u64, Option.Some(gd_req))?
+    assert def_gd.body.contains("cont_save_1:") && def_gd.body.contains("cont_resume_1:")
+
     let Option.Some((eu_dem, eu_req)) = cont_prepare_split(m, mut memo_a, f_eu, [SuspendCallSite { fn_def: d_eu, block_id: 0u32, inst_idx: 1u32 }], cfg) else {
         assert false; return ()
     }
-    let (target, _) = clt_host_target()
     let def_eu = cst_emit_one(m, target, eu_dem, 0x9104u64, Option.Some(eu_req))?
     assert def_eu.body.contains("ret i8 0")
+}
+
+test "cont_split wasm32: multi-frame HostCall, ParamInout, @export start/resume/cancel, and 4-way interleaving" {
+    let w = empty_wire()
+    let m = w.module
+    let t_u64: u32 = 0u32; m.types.push(BirTypeNode.Scalar { scalar: BirScalar.U64 })
+    let t_u8: u32 = 1u32; m.types.push(BirTypeNode.Scalar { scalar: BirScalar.U8 })
+    let t_slice: u32 = 2u32; m.types.push(BirTypeNode.Slice { elem: t_u8 })
+    let d_inner: u32 = 0u32; m.refs.push(BirRef.Callee { sym: tsym(0x9201u64) })
+    let d_outer: u32 = 1u32; m.refs.push(BirRef.Callee { sym: tsym(0x9202u64) })
+
+    // inner(id: u64, mut acc: u64) -> u64 { acc = acc + 10; let r = host_step(id); acc = acc + r; acc + id }
+    let host_sig = CSignature {
+        symbol: "host_step",
+        kind: FfiKind.Plain,
+        params: [CParam.Int { scalar: BirScalar.U64 }],
+        ret: CRet.Int { scalar: BirScalar.U64 },
+        errno: false,
+        variadic_from: Option.None,
+        callbacks: [],
+        may_suspend: true,
+    }
+    let own_in = fl_t_plain_own(8u64, 2u64, [10u64])
+    own_in.blocks[0u64].entry = [SlotState.Init, SlotState.Init]
+    let f_inner = BirFunction {
+        counted: Option.Some(own_in), def: d_inner, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [
+            BirParam { name: "id", slot: 0u32, ty: t_u64, convention: ParamConvention.Move },
+            BirParam { name: "acc", slot: 1u32, ty: t_u64, convention: ParamConvention.Inout },
+        ],
+        return_type: t_u64,
+        slots: [
+            BirSlot { id: 0u32, name: "id", ty: t_u64, kind: BirSlotKind.ParamValue },
+            BirSlot { id: 1u32, name: "acc", ty: t_u64, kind: BirSlotKind.ParamInout },
+        ],
+        reg_types: [t_u64, t_u64, t_u64, t_u64, t_u64, t_u64, t_u64, t_u64],
+        blocks: [BirBlock {
+            id: 0u32, label: "b0",
+            insts: [
+                BirInst { ownership: Option.Some(OwnershipOp.Copy { dst: 0u32, access: BirMem.Root { at: BirPlace { root: 0u32, projections: [] } } }), origin: Option.None, op: BirOp.LoadPlace { dst: 0u32, place: BirPlace { root: 0u32, projections: [] } }, body_start: 0u64, body_len: 0u64 },
+                BirInst { ownership: Option.Some(OwnershipOp.Copy { dst: 1u32, access: BirMem.Root { at: BirPlace { root: 1u32, projections: [] } } }), origin: Option.None, op: BirOp.LoadPlace { dst: 1u32, place: BirPlace { root: 1u32, projections: [] } }, body_start: 0u64, body_len: 0u64 },
+                BirInst { origin: Option.None, op: BirOp.Const { dst: 2u32, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 10u64 } }, body_start: 0u64, body_len: 0u64 },
+                BirInst { origin: Option.None, op: BirOp.Binary { dst: 3u32, operand_ty: t_u64, op: BirBinOp.IntAddWrap, lhs: 1u32, rhs: 2u32 }, body_start: 0u64, body_len: 0u64 },
+                BirInst { origin: Option.None, op: BirOp.StorePlace { place: BirPlace { root: 1u32, projections: [] }, src: 3u32 }, body_start: 0u64, body_len: 0u64 },
+                BirInst { origin: Option.None, op: BirOp.CCall { dst: 4u32, errno: Option.None, sig: host_sig, args: [BirCallArg.ByValue { reg: 0u32, convention: ParamConvention.Move }] }, body_start: 0u64, body_len: 0u64 },
+                BirInst { ownership: Option.Some(OwnershipOp.Copy { dst: 5u32, access: BirMem.Root { at: BirPlace { root: 1u32, projections: [] } } }), origin: Option.None, op: BirOp.LoadPlace { dst: 5u32, place: BirPlace { root: 1u32, projections: [] } }, body_start: 0u64, body_len: 0u64 },
+                BirInst { origin: Option.None, op: BirOp.Binary { dst: 6u32, operand_ty: t_u64, op: BirBinOp.IntAddWrap, lhs: 5u32, rhs: 4u32 }, body_start: 0u64, body_len: 0u64 },
+                BirInst { origin: Option.None, op: BirOp.StorePlace { place: BirPlace { root: 1u32, projections: [] }, src: 6u32 }, body_start: 0u64, body_len: 0u64 },
+                BirInst { origin: Option.None, op: BirOp.Binary { dst: 7u32, operand_ty: t_u64, op: BirBinOp.IntAddWrap, lhs: 6u32, rhs: 0u32 }, body_start: 0u64, body_len: 0u64 },
+            ],
+            term: BirTerminator.Return { value: 7u32, origin: Option.None },
+            loop_origin: Option.None,
+        }],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+
+    // @export("work") outer(id: u64, mut out_buf: [u8]) -> u64 {
+    //   let local_acc: u64 = id * 100;
+    //   let r1 = inner(id, mut local_acc);
+    //   let r2 = inner(id + 1, mut local_acc);
+    //   out_buf[0] = (r1 + r2) as u8; // verifies @export UnpackedSlice survives 2 suspends!
+    //   r1 + r2 + local_acc
+    // }
+    let own_out = fl_t_plain_own(11u64, 3u64, [11u64])
+    own_out.blocks[0u64].entry = [SlotState.Init, SlotState.Init, SlotState.Uninit]
+    let f_outer = BirFunction {
+        counted: Option.Some(own_out), def: d_outer, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [
+            BirParam { name: "id", slot: 0u32, ty: t_u64, convention: ParamConvention.Read },
+            BirParam { name: "out_buf", slot: 1u32, ty: t_slice, convention: ParamConvention.Inout },
+        ],
+        return_type: t_u64,
+        slots: [
+            BirSlot { id: 0u32, name: "id", ty: t_u64, kind: BirSlotKind.ParamValue },
+            BirSlot { id: 1u32, name: "out_buf", ty: t_slice, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 2u32, name: "local_acc", ty: t_u64, kind: BirSlotKind.Local },
+        ],
+        reg_types: [t_u64, t_u64, t_u64, t_u64, t_u64, t_u64, t_u64, t_u64, t_u8, t_u64, t_u64],
+        blocks: [BirBlock {
+            id: 0u32, label: "b0",
+            insts: [
+                BirInst { ownership: Option.Some(OwnershipOp.Copy { dst: 0u32, access: BirMem.Root { at: BirPlace { root: 0u32, projections: [] } } }), origin: Option.None, op: BirOp.LoadPlace { dst: 0u32, place: BirPlace { root: 0u32, projections: [] } }, body_start: 0u64, body_len: 0u64 },
+                BirInst { origin: Option.None, op: BirOp.Const { dst: 1u32, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 100u64 } }, body_start: 0u64, body_len: 0u64 },
+                BirInst { origin: Option.None, op: BirOp.Binary { dst: 2u32, operand_ty: t_u64, op: BirBinOp.IntMulWrap, lhs: 0u32, rhs: 1u32 }, body_start: 0u64, body_len: 0u64 },
+                BirInst { origin: Option.None, op: BirOp.StorePlace { place: BirPlace { root: 2u32, projections: [] }, src: 2u32 }, body_start: 0u64, body_len: 0u64 },
+                BirInst { origin: Option.None, op: BirOp.Call { dst: 3u32, callee: d_inner, args: [BirCallArg.ByValue { reg: 0u32, convention: ParamConvention.Move }, BirCallArg.ByPlace { place: BirPlace { root: 2u32, projections: [] }, convention: ParamConvention.Inout }] }, body_start: 0u64, body_len: 0u64 },
+                BirInst { origin: Option.None, op: BirOp.Const { dst: 4u32, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 1u64 } }, body_start: 0u64, body_len: 0u64 },
+                BirInst { origin: Option.None, op: BirOp.Binary { dst: 5u32, operand_ty: t_u64, op: BirBinOp.IntAddWrap, lhs: 0u32, rhs: 4u32 }, body_start: 0u64, body_len: 0u64 },
+                BirInst { origin: Option.None, op: BirOp.Call { dst: 6u32, callee: d_inner, args: [BirCallArg.ByValue { reg: 5u32, convention: ParamConvention.Move }, BirCallArg.ByPlace { place: BirPlace { root: 2u32, projections: [] }, convention: ParamConvention.Inout }] }, body_start: 0u64, body_len: 0u64 },
+                BirInst { origin: Option.None, op: BirOp.Binary { dst: 7u32, operand_ty: t_u64, op: BirBinOp.IntAddWrap, lhs: 3u32, rhs: 6u32 }, body_start: 0u64, body_len: 0u64 },
+                BirInst { origin: Option.None, op: BirOp.Cast { dst: 8u32, src_ty: t_u64, dst_ty: t_u8, kind: BirCastKind.IntTrunc, src: 7u32 }, body_start: 0u64, body_len: 0u64 },
+                BirInst { origin: Option.None, op: BirOp.Const { dst: 9u32, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0u64 } }, body_start: 0u64, body_len: 0u64 },
+                BirInst { origin: Option.None, op: BirOp.StorePlace { place: BirPlace { root: 1u32, projections: [BirProj.Index { index: 9u32, elem_ty: t_u8, bounds: Bounds.Checked }] }, src: 8u32 }, body_start: 0u64, body_len: 0u64 },
+                BirInst { ownership: Option.Some(OwnershipOp.Copy { dst: 10u32, access: BirMem.Root { at: BirPlace { root: 2u32, projections: [] } } }), origin: Option.None, op: BirOp.LoadPlace { dst: 10u32, place: BirPlace { root: 2u32, projections: [] } }, body_start: 0u64, body_len: 0u64 },
+                BirInst { origin: Option.None, op: BirOp.Binary { dst: 10u32, operand_ty: t_u64, op: BirBinOp.IntAddWrap, lhs: 7u32, rhs: 10u32 }, body_start: 0u64, body_len: 0u64 },
+            ],
+            term: BirTerminator.Return { value: 10u32, origin: Option.None },
+            loop_origin: Option.None,
+        }],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        export_name: Option.Some("work"),
+    }
+    // Fix unique reg def for final addition (reg 11).
+    f_outer.reg_types.push(t_u64)
+    f_outer.blocks[0u64].insts[13u64] = BirInst { origin: Option.None, op: BirOp.Binary { dst: 11u32, operand_ty: t_u64, op: BirBinOp.IntAddWrap, lhs: 7u32, rhs: 10u32 }, body_start: 0u64, body_len: 0u64 }
+    f_outer.blocks[0u64].term = BirTerminator.Return { value: 11u32, origin: Option.None }
+    let own_fix = fl_t_plain_own(12u64, 3u64, [14u64])
+    own_fix.blocks[0u64].entry = [SlotState.Init, SlotState.Init, SlotState.Uninit]
+    own_fix.blocks[0u64].insts[3u64].changes = [SlotChange { slot: 2u32, state: SlotState.Init }]
+    f_outer.counted = Option.Some(move own_fix)
+
+    m.functions = [
+        BirFunctionEntry { def: d_inner, function: f_inner.clone() },
+        BirFunctionEntry { def: d_outer, function: f_outer.clone() },
+    ]
+    let target = LlvmTarget.Wasm32Unknown
+    let memo_a = abi_memo_for(m, target)
+    let cfg = cont_wasm_frame_config()
+    cfg.clean_return_defs.insert(d_inner)
+
+    let Option.Some((in_dem, in_req)) = cont_prepare_split(m, mut memo_a, f_inner.clone(), [SuspendCallSite { fn_def: d_inner, block_id: 0u32, inst_idx: 5u32 }], cfg) else {
+        assert false; return ()
+    }
+    let out_sites: Vec<SuspendCallSite> = [
+        SuspendCallSite { fn_def: d_outer, block_id: 0u32, inst_idx: 4u32 },
+        SuspendCallSite { fn_def: d_outer, block_id: 0u32, inst_idx: 7u32 },
+    ]
+    let out_dem_r = cont_demote_regs(m, mut memo_a, f_outer.clone(), out_sites.view_of(), cfg)
+    let dem_msg: str = if out_dem_r.issues.len() > 0u64 { frame_issue_describe(out_dem_r.issues[0u64]) } else { "ok" }
+    std.r#test.assert_msg(!out_dem_r.has_errors, "out_dem errors: $dem_msg")
+    let out_lay_r = frame_layout_run(m, mut memo_a, out_dem_r.function, out_dem_r.sites.view_of(), cfg)
+    let lay_msg: str = if out_lay_r.issues.len() > 0u64 { frame_issue_describe(out_lay_r.issues[0u64]) } else { "ok" }
+    std.r#test.assert_msg(!out_lay_r.has_errors && out_lay_r.emit_ready, "out_lay errors: $lay_msg")
+    let Option.Some((out_dem, out_req)) = cont_prepare_split(m, mut memo_a, f_outer.clone(), out_sites.view_of(), cfg) else {
+        assert false; return ()
+    }
+    m.functions[0u64].function = in_dem.clone()
+    m.functions[1u64].function = out_dem.clone()
+
+    let (def_in, traps_in) = try { cst_emit_one_with_traps(m, target, in_dem, 0x9201u64, Option.Some(in_req))? } catch { BodyGap { reason } => { std.r#test.assert_msg(false, "def_in: $reason"); return () } }
+    let (def_out, traps_out) = try { cst_emit_one_with_traps(m, target, out_dem.clone(), 0x9202u64, Option.Some(out_req))? } catch { BodyGap { reason } => { std.r#test.assert_msg(false, "def_out: $reason"); return () } }
+
+    let memo_w = emit_memo_for(m, target)
+    let abi_out = for_function(m, mut memo_w.abi, out_dem)
+    let ew = Emit { memo: memo_w, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+    ew.md.mode = LocateMode.Strip
+    ew.traps.strip_blame = true
+    let wraps = try { emit_wasm_resumable_export_wrappers(m, mut ew, target, out_dem, abi_out, def_out.sym, "test.work", "work", RtMode.Library)? } catch { BodyGap { reason } => { std.r#test.assert_msg(false, "wraps: $reason"); return () } }
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let wasm_ld = wasm_find_ld()
+        if std.os.linux() { assert wasm_ld != "" }
+        if wasm_ld == "" { return () }
+        let dir = std.os.temp_dir("/tmp", "blood-wasm-cont-e2e")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+
+        let rt_ir = wasm_rt_input(.Library).emit_wasm_rt_ir()?
+        let layout = shard_layout(target)
+        let mod_ir: str = "target datalayout = \"${layout}\"\ntarget triple = \"wasm32-unknown-unknown\"\n"
+        mod_ir.push("@__blood_rt_tls = external hidden thread_local global [512 x i8], align 16\n")
+        mod_ir.push("@__blood_arena_base = external hidden thread_local global ptr, align 4\n")
+        mod_ir.push("@__blood_arena_wm = external hidden thread_local global i64, align 8\n")
+        mod_ir.push("@__blood_arena_drops = external hidden thread_local global ptr, align 4\n")
+        mod_ir.push("@.fn_anon = private unnamed_addr constant [1 x i8] c\"\\00\", align 1\n")
+        mod_ir.push("@.site_anon = private unnamed_addr constant { i32, i32 } zeroinitializer, align 4\n")
+        mod_ir.push("$DECL_TLS_ADDR\n$DECL_TRAP\n$DECL_MEMCPY\n$DECL_MEMSET\n$CONT_DECL_RESERVE\n$CONT_DECL_TAKE_RESUME_VAL\n$CONT_DECL_IS_CANCELLING\n")
+        mod_ir.push("declare hidden void @__blood_export_enter(ptr, ptr, i64) nounwind\n")
+        mod_ir.push("declare hidden void @__blood_export_leave(ptr) nounwind\n")
+        mod_ir.push("declare hidden void @__blood_arena_restore(i64) nounwind\n")
+        mod_ir.push("declare hidden void @__blood_arena_foreign_exit() nounwind\n")
+        mod_ir.push("declare hidden void @__blood_trap_bounds_check(ptr) cold noreturn nounwind\n")
+        mod_ir.push("declare hidden void @__blood_trap_null_pointer(ptr) cold noreturn nounwind\n")
+        mod_ir.push("declare hidden void @__blood_trap_assertion_failed(ptr) cold noreturn nounwind\n")
+        mod_ir.push("declare hidden void @__blood_trap_overflow(ptr) cold noreturn nounwind\n")
+        mod_ir.push("declare void @__blood_cont_park(i32) nounwind\n")
+        mod_ir.push("declare hidden i32 @__blood_cont_park_finish(ptr) noinline nounwind\n")
+        mod_ir.push("declare hidden i32 @__blood_cont_resume_begin(i32, i64, i32) noinline nounwind\n")
+        mod_ir.push("declare hidden ptr @__blood_cont_slot_sret(i32) nounwind\n")
+        mod_ir.push("declare hidden i32 @__blood_cont_resume_end(i32, i32) noinline nounwind\n")
+        mod_ir.push("declare i32 @__blood_cont_last_effect() nounwind\n")
+        mod_ir.push("declare i32 @__blood_cont_live_count() nounwind\n")
+        mod_ir.push("declare i64 @host_step(i64) \"wasm-import-module\"=\"env\" \"wasm-import-name\"=\"host_step\"\n")
+        mod_ir.push("@llvm.used = appending global [6 x ptr] [ptr @work_start, ptr @work_resume, ptr @work_cancel, ptr @__blood_cont_park, ptr @__blood_cont_last_effect, ptr @__blood_cont_live_count], section \"llvm.metadata\"\n")
+        // Emit deduplicated trap site globals generated by export/body checks.
+        let all_sites: Vec<EmitRow> = []
+        for s in move traps_in { all_sites.push(move s) }
+        for s in move traps_out { all_sites.push(move s) }
+        for s in move ew.traps.sites { all_sites.push(move s) }
+        for s in sorted_defs(all_sites) {
+            if s.kind is RowKind.Define && s.key != "@.fn_anon" { mod_ir.push(s.text) }
+        }
+        mod_ir.push(cst_render_fn(def_in, "i64", "i64 %arg_0, ptr nonnull align 8 %arg_1"))
+        mod_ir.push(cst_render_fn(def_out, "i64", "i64 %arg_0, ptr nonnull align 8 %arg_1"))
+        mod_ir.push(wraps.start_ir)
+        mod_ir.push(wraps.resume_ir)
+        mod_ir.push(wraps.cancel_ir)
+        mod_ir.push("attributes #0 = { nounwind }\nattributes #1 = { cold noreturn nounwind }\n")
+        mod_ir.push(clt_footer())
+
+        shard_test_write("$dir/rt.ll", rt_ir)?
+        shard_test_write("$dir/mod.ll", mod_ir)?
+        for nm in ["rt", "mod"] {
+            wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", "-O2", "-Wno-override-module", "-c", "$dir/$nm.ll", "-o", "$dir/$nm.o"])?
+        }
+        wasm_run_checked(wasm_ld, ["--no-entry", "--gc-sections", "--stack-first", "-z", "stack-size=131072", "--export-memory", "$dir/mod.o", "$dir/rt.o", "-o", "$dir/work.wasm"])?
+
+        let js_bin = wasm_find_js_runner()
+        if js_bin != "" {
+            let js: str = "const fs = require('node:fs');\n"
+            js.push("let syncMode = false;\n")
+            js.push("let exportsRef = null;\n")
+            js.push("const hostCalls = [];\n")
+            js.push("const imports = { env: { host_step(v) {\n")
+            js.push("  hostCalls.push(v);\n")
+            js.push("  if (syncMode) return v * 5n;\n")
+            js.push("  exportsRef.__blood_cont_park(Number(v) + 1000);\n")
+            js.push("  return 0n;\n")
+            js.push("} } };\n")
+            js.push("const inst = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])), imports);\n")
+            js.push("exportsRef = inst.exports;\n")
+            js.push("const { work_start, work_resume, work_cancel, blood_alloc, blood_free, __blood_cont_last_effect, __blood_cont_live_count, memory } = inst.exports;\n")
+            // 1. Sync fast path: 0 handles allocated!
+            js.push("syncMode = true;\n")
+            js.push("const outSync = blood_alloc(8, 8); const bufSync = blood_alloc(4, 1);\n")
+            js.push("const stSync = work_start(3n, bufSync, 4, outSync);\n")
+            js.push("if (stSync !== 0 || __blood_cont_live_count() !== 0) throw new Error('sync path failed: ' + stSync);\n")
+            js.push("const dv = () => new DataView(memory.buffer);\n")
+            js.push("const u8 = () => new Uint8Array(memory.buffer);\n")
+            // Expected for id: acc0 = id*100; step1: acc1 = acc0 + 10 + reply1, r1 = acc1 + id;
+            // step2: acc2 = acc1 + 10 + reply2, r2 = acc2 + (id+1); out = r1 + r2 + acc2; buf[0] = (r1 + r2) & 0xff.
+            js.push("function expected(id, rep1, rep2) {\n")
+            js.push("  const acc1 = id * 100n + 10n + rep1; const r1 = acc1 + id;\n")
+            js.push("  const acc2 = acc1 + 10n + rep2; const r2 = acc2 + (id + 1n);\n")
+            js.push("  return { val: r1 + r2 + acc2, byte: Number((r1 + r2) & 255n) };\n}\n")
+            js.push("const expSync = expected(3n, 15n, 20n);\n")
+            js.push("if (dv().getBigUint64(outSync, true) !== expSync.val || u8()[bufSync] !== expSync.byte) throw new Error('sync val mismatch');\n")
+            js.push("blood_free(outSync, 8); blood_free(bufSync, 4);\n")
+            // 2. 4 overlapping concurrent invocations interleaved out-of-order on ONE Wasm32 instance!
+            js.push("syncMode = false;\n")
+            js.push("const tasks = [1n, 2n, 3n, 4n].map((id) => ({ id, out: blood_alloc(8, 8), buf: blood_alloc(4, 1), h: 0 }));\n")
+            js.push("for (const t of tasks) {\n")
+            js.push("  t.h = work_start(t.id, t.buf, 4, t.out);\n")
+            js.push("  if (t.h <= 0) throw new Error('expected park handle, got ' + t.h);\n")
+            js.push("  if (__blood_cont_last_effect() !== Number(t.id) + 1000) throw new Error('bad effect tag');\n")
+            js.push("}\n")
+            js.push("if (__blood_cont_live_count() !== 4) throw new Error('live != 4');\n")
+            // Interleave: resume tasks[2] -> repark; cancel tasks[1]; resume tasks[0] -> repark -> finish; resume tasks[3] -> repark; finish tasks[2]; finish tasks[3].
+            js.push("const oldH2 = tasks[2].h;\n")
+            js.push("tasks[2].h = work_resume(oldH2, 31n);\n")
+            js.push("if (tasks[2].h <= 0 || tasks[2].h === oldH2) throw new Error('bad repark h2');\n")
+            js.push("if (work_resume(oldH2, 0n) !== -1) throw new Error('stale h2 accepted');\n")
+            js.push("if (work_cancel(tasks[1].h) !== 0) throw new Error('cancel h1 failed');\n")
+            js.push("if (work_resume(tasks[1].h, 99n) !== -1) throw new Error('cancelled h1 resumed');\n")
+            js.push("if (__blood_cont_live_count() !== 3) throw new Error('live != 3 after cancel');\n")
+            js.push("tasks[0].h = work_resume(tasks[0].h, 11n);\n")
+            js.push("if (work_resume(tasks[0].h, 12n) !== 0) throw new Error('finish h0 failed');\n")
+            js.push("tasks[3].h = work_resume(tasks[3].h, 41n);\n")
+            js.push("if (work_resume(tasks[2].h, 32n) !== 0) throw new Error('finish h2 failed');\n")
+            js.push("if (work_resume(tasks[3].h, 42n) !== 0) throw new Error('finish h3 failed');\n")
+            js.push("if (__blood_cont_live_count() !== 0) throw new Error('leaked handles: ' + __blood_cont_live_count());\n")
+            // Verify zero corruption across all 3 completed tasks!
+            js.push("for (const [idx, rep1, rep2] of [[0, 11n, 12n], [2, 31n, 32n], [3, 41n, 42n]]) {\n")
+            js.push("  const t = tasks[idx]; const want = expected(t.id, rep1, rep2);\n")
+            js.push("  const got = dv().getBigUint64(t.out, true); const gb = u8()[t.buf];\n")
+            js.push("  if (got !== want.val || gb !== want.byte) throw new Error('task ' + idx + ' mismatch: got ' + got + '/' + gb + ' want ' + want.val + '/' + want.byte);\n")
+            js.push("}\n")
+            // Verify host_step was NEVER replayed on resume: 2 sync + 4 initial + 3 second-step = 9 total calls!
+            js.push("if (hostCalls.length !== 9) throw new Error('host_step replay count wrong: ' + hostCalls.length);\n")
+            shard_test_write("$dir/check_work.cjs", js)?
+            wasm_run_checked(js_bin, ["$dir/check_work.cjs", "$dir/work.wasm"])?
+        }
+    }
 }

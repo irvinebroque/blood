@@ -67,6 +67,8 @@ priv fn emit_scan_decode_one(
     // A signature-row unit is resolved from its signature later; its body marks are the one thing
     // that needs the body, and the body is decoded right here.
     let marks: Option<BodyMarks> = if need_resolved { Option.None } else if !rewrote { Option.Some(emit_body_marks_of(dec.function, move std.mem.take(mut dec.types))) } else { (try emit_callee_body_marks(cu.unit)).ok() }
+    let local_may_suspend = blood.link.fn_local_may_suspend(dec.function)
+    if local_may_suspend { leaf = Option.None }
     let edges = emit_unit_edges(cu.id, dec.function, dec.refs)?
     CachedUnitScan {
         key,
@@ -87,6 +89,7 @@ priv fn emit_scan_decode_one(
         may_sink,
         inline_class,
         target_reach,
+        local_may_suspend,
     }
 }
 
@@ -385,6 +388,7 @@ priv fn emit_scan_merge(
             local_may_alloc: lma, has_heap_budget: hhb,
             process: rp, edges: re, resolved: rr, wops: rw, calls: rcalls, leaf: rleaf,
             marks: rmarks, sites: rsites, may_sink: _, inline_class: ric, target_reach: tr,
+            local_may_suspend: lms,
         } = move row
         // Keep ABI cache populated for every unit (including target-dead units) so unpruned
         // callers still verify against `EmitFrozenTable` before `prune_target_blocks` cuts them.
@@ -429,11 +433,12 @@ priv fn emit_scan_merge(
         emit_stamp_uncounted_body(mut re, cu, uncounted_bases)
         let slot = edges.put(cu.id, re)
         if slot == cone_seeds.len() {
-            cone_seeds.push(blood.link.UnitConeSeeds { arena: la, frame: lf, alloc: lma })
+            cone_seeds.push(blood.link.UnitConeSeeds { arena: la, frame: lf, alloc: lma, suspend: lms })
         } else {
-            // Duplicate UnitIds: arena and frame are last-wins, while alloc stays monotone.
+            // Duplicate UnitIds: arena and frame are last-wins, while alloc and suspend stay monotone.
             let prev_alloc = cone_seeds[slot].alloc
-            cone_seeds[slot] = blood.link.UnitConeSeeds { arena: la, frame: lf, alloc: prev_alloc || lma }
+            let prev_susp = cone_seeds[slot].suspend
+            cone_seeds[slot] = blood.link.UnitConeSeeds { arena: la, frame: lf, alloc: prev_alloc || lma, suspend: prev_susp || lms }
         }
         i += 1u64
     }
@@ -464,6 +469,7 @@ priv fn emit_scan_merge(
             arena_cone: cones.arena_cone, frame_cone: cones.frame_cone,
             alloc_cone: cones.alloc_cone, heap_budget_units, target_dead_units: dead,
             unit_binds_objc,
+            suspend_cone: cones.suspend_cone, suspend_indirect: cones.suspend_indirect,
         },
         leaves, hints: ReleaseShardHints { wops, calls, sites, has_sites: collect_leaves, make_fns, inline_class }, all_refs, hits, misses: n_misses,
     }

@@ -109,6 +109,8 @@ pub struct DefOpSig {
     ptr_params: u64 = 0
     /// The OSes a foreign op exists on (`@target(os = ..)`), one bit per `TARGET_OS_WORDS` row; `255` is all.
     target_mask: u8 = 255
+    /// Whether this `extern service` op may cooperatively suspend the current Wasm continuation (`@suspend`).
+    may_suspend: bool = false
     private: bool
     /// The written `from` of a trait op (b1895): which parameters its result may borrow from.
     from_clause: std.meta.FromClause = std.meta.FromClause { rows: [] }

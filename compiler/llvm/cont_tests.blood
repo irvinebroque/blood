@@ -99,19 +99,25 @@ test "cont_llvm: eligibility gates target, signal_safe, export_name, budget, Ste
     let c_ok = clt_ctx(LlvmTarget.Aarch64MacOs, RetAbi.Scalar { value: AbiValue.Scalar { scalar: BirScalar.U64 } }, 0u32, [0u32])
     let fe_ok = clt_emitter(LlvmTarget.Aarch64MacOs)
     assert cont_fn_eligible(LlvmTarget.Aarch64MacOs, c_ok.f, fe_ok, ok_lay)
-    assert !cont_fn_eligible(LlvmTarget.Wasm32Unknown, c_ok.f, fe_ok, ok_lay)
+    let fe_wasm = clt_emitter(LlvmTarget.Wasm32Unknown)
+    assert cont_fn_eligible(LlvmTarget.Wasm32Unknown, c_ok.f, fe_wasm, ok_lay)
 
     let f_sig = c_ok.f.clone(); f_sig.signal_safe = true
     assert !cont_fn_eligible(LlvmTarget.Aarch64MacOs, f_sig, fe_ok, ok_lay)
+    assert !cont_fn_eligible(LlvmTarget.Wasm32Unknown, f_sig, fe_wasm, ok_lay)
 
     let c_exp = clt_ctx(LlvmTarget.Aarch64MacOs, RetAbi.Scalar { value: AbiValue.Scalar { scalar: BirScalar.U64 } }, 0u32, [0u32], Option.None, Option.Some("exported"))
     assert !cont_fn_eligible(LlvmTarget.Aarch64MacOs, c_exp.f, fe_ok, ok_lay)
+    assert cont_fn_eligible(LlvmTarget.Wasm32Unknown, c_exp.f, fe_wasm, ok_lay)
 
     let c_bud = clt_ctx(LlvmTarget.Aarch64MacOs, RetAbi.Scalar { value: AbiValue.Scalar { scalar: BirScalar.U64 } }, 0u32, [0u32], Option.Some(BirBudget { max_steps: Option.Some(100u64), max_heap_allocs: Option.None, max_buffer_copies: Option.None }))
     assert !cont_fn_eligible(LlvmTarget.Aarch64MacOs, c_bud.f, fe_ok, ok_lay)
+    assert cont_fn_eligible(LlvmTarget.Wasm32Unknown, c_bud.f, fe_wasm, ok_lay)
 
     let fe_own = clt_emitter(LlvmTarget.Aarch64MacOs); fe_own.steps = StepCount.Own { limit: 10u64 }
     assert !cont_fn_eligible(LlvmTarget.Aarch64MacOs, c_ok.f, fe_own, ok_lay)
+    let fe_wasm_own = clt_emitter(LlvmTarget.Wasm32Unknown); fe_wasm_own.steps = StepCount.Own { limit: 10u64 }
+    assert cont_fn_eligible(LlvmTarget.Wasm32Unknown, c_ok.f, fe_wasm_own, ok_lay)
     let fe_sh = clt_emitter(LlvmTarget.Aarch64MacOs); fe_sh.steps = StepCount.Shared
     assert cont_fn_eligible(LlvmTarget.Aarch64MacOs, c_ok.f, fe_sh, ok_lay)
 

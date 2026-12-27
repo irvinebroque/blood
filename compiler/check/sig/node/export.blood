@@ -66,7 +66,7 @@ priv fn sn_ops_ix(d: blood.Def, deps: blood.Sigs, ops: Vec<blood.DefOpSig>, fore
                 }
             }
         }
-        out.push(blood.SigOp { name: op.name.clone(), params, ret, fails: blood.check.sn_fails(d, deps, op.errors)?, symbol: op.symbol.clone(), private: op.private, variadic_from: op.variadic_from , from, target_mask: op.target_mask, ptr_params: op.ptr_params, defaults })
+        out.push(blood.SigOp { name: op.name.clone(), params, ret, fails: blood.check.sn_fails(d, deps, op.errors)?, symbol: op.symbol.clone(), private: op.private, variadic_from: op.variadic_from , from, target_mask: op.target_mask, ptr_params: op.ptr_params, defaults, may_suspend: op.may_suspend })
     }
     out
 }

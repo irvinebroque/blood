@@ -21,6 +21,7 @@ pub struct ContActiveCall {
     pub dst_slot_align: u64,
     pub dst_is_unit: bool,
     pub resume_slot_ptr: str,
+    pub cancel_label: str,
 }
 
 /// Validated, cell-bound continuation split plan attached to `FnEmit.cont_plan` inside
@@ -31,37 +32,31 @@ pub struct ContEmitPlan {
     pub reg_cells: Vec<ContCell>,
     pub slot_cells: Vec<ContCell>,
     pub resume_slots: Vec<ContCell>,
+    pub site_has_interrupt_take: Vec<bool>,
 }
 
 /// Runs [[cont_demote_regs]] and re-runs [[frame_layout_run]] to build a verified
 /// `(demoted_fn, ContSplitRequest)` pair, failing closed with `None` if `f` has layout errors,
-/// non-zero `drop_flag_count` (until drop-flag bit maintenance is wired), a non-zero entry block
-/// id (required by `fn_bind_params`), or any surviving non-cell non-ZST `Reg` field.
-priv fn cont_prepare_split(
+/// a non-zero entry block id (required by `fn_bind_params`), or any surviving non-cell non-ZST
+/// `Reg` field.
+pub fn cont_prepare_split(
     m: BirModule,
     mut memo: AbiMemo,
     f: BirFunction,
     raw_sites: [SuspendCallSite],
-    cfg: FrameLayoutConfig,
+    config: FrameLayoutConfig,
 ) -> Option<(BirFunction, ContSplitRequest)> {
     if f.blocks.len() == 0u64 || f.blocks[0u64].id != 0u32 { return Option.None }
-    let dem = cont_demote_regs(m, mut memo, f, raw_sites, cfg)
+    let dem = cont_demote_regs(m, mut memo, f, raw_sites, config)
     if dem.has_errors || dem.sites.len() == 0u64 { return Option.None }
-    let lay = frame_layout_run(m, mut memo, dem.function, dem.sites.view_of(), cfg)
+    let lay = frame_layout_run(m, mut memo, dem.function, dem.sites.view_of(), config)
     if !lay.emit_ready || lay.has_errors || lay.sites.len() != dem.site_dst_slots.len() {
         return Option.None
-    }
-    for si in 0u64..lay.sites.len() {
-        let sf = lay.sites[si]
-        if sf.drop_flag_count != 0u32 || (sf.kind is FrameSiteKind.DirectPark) { return Option.None }
     }
     for fld in lay.fields {
         match fld.kind {
             FrameItemKind.Reg { id } => {
                 if fld.size > 0u64 && !uses_reg_cell(m, mut memo, dem.function.reg_types[id.to_u64()]) { return .None }
-            },
-            FrameItemKind.Slot { id } => {
-                if dem.function.slots[id.to_u64()].guarded { return Option.None }
             },
             _ => (),
         }
@@ -100,8 +95,8 @@ pub fn cont_bind_emit_plan(
     }
     for p in c.f.params {
         let pu: u64 = p.slot.to_u64()
-        if pu >= fe.frame.slots.len() || !(fe.frame.slots[pu] is SlotStorage.Ptr) {
-            fail BodyGap { reason: "continuation-split parameter slot must use SlotStorage.Ptr" }
+        if pu >= fe.frame.slots.len() || !(fe.frame.slots[pu] is SlotStorage.Ptr || fe.frame.slots[pu] is SlotStorage.IndirectPtr || fe.frame.slots[pu] is SlotStorage.SsaSlice || fe.frame.slots[pu] is SlotStorage.SsaView) {
+            fail BodyGap { reason: "continuation-split parameter slot must use Ptr, IndirectPtr, SsaSlice, or SsaView storage" }
         }
     }
 
@@ -149,11 +144,14 @@ pub fn cont_bind_emit_plan(
             reg_cells.push(ContCell { ptr: "", align: 1u64 })
         }
     }
+    let pal: u64 = ptr_bytes(target_ptr_width(c.target))
     let slot_cells: Vec<ContCell> = Vec.with_capacity(ns)
     for si in 0u64..ns {
         if si < fe.frame.slots.len() && fe.frame.slots[si] is SlotStorage.Ptr { name } {
             let sa = type_size_align(m, mut memo.abi, c.f.slots[si].ty)
             slot_cells.push(ContCell { ptr: name.clone(), align: if sa.align >= 1u64 { sa.align } else { 1u64 } })
+        } else if si < fe.frame.slots.len() && fe.frame.slots[si] is SlotStorage.IndirectPtr { cell } {
+            slot_cells.push(ContCell { ptr: cell.clone(), align: pal })
         } else {
             slot_cells.push(ContCell { ptr: "", align: 1u64 })
         }
@@ -161,14 +159,9 @@ pub fn cont_bind_emit_plan(
 
     // Validate site correspondence, unique coordinates, opcode/kind match, and site_dst_slots.
     let seen_coords: Set<u64> = Set.new()
+    let site_has_interrupt_take: Vec<bool> = Vec.with_capacity(lay.sites.len())
     for si in 0u64..lay.sites.len() {
         let sf = cont_validate_site(c, fe, lay, si)?
-        if sf.drop_flag_count != 0u32 {
-            fail BodyGap { reason: "continuation sites with drop flags are not yet wired into emit_function" }
-        }
-        if sf.kind is FrameSiteKind.DirectPark {
-            fail BodyGap { reason: "DirectPark continuation sites require a continuation-aware runtime leaf" }
-        }
         let .Some(bi) = tf_block_idx(c.f, sf.site.block_id) else {
             fail BodyGap { reason: "continuation site block_id out of range" }
         }
@@ -185,56 +178,70 @@ pub fn cont_bind_emit_plan(
         if !(blk.insts[ii].ownership is Option.None) {
             fail BodyGap { reason: "continuation site instruction must not carry an OwnershipOp" }
         }
+        // Detect if a `BirOp.InterruptTake` immediately follows (for `defer` / `linear` unwind edges).
+        let after_idx: u64 = if req.site_dst_slots[si] is Option.Some { ii + 2u64 } else { ii + 1u64 }
+        let has_irq_take: bool = after_idx < blk.insts.len() && blk.insts[after_idx].op is BirOp.InterruptTake
+        site_has_interrupt_take.push(has_irq_take)
         let op = blk.insts[ii].op
-        let (dst, call_ret): (u32, RetAbi) = match op {
+        let (dst_opt, call_ret): (Option<u32>, RetAbi) = match op {
             BirOp.Call { dst: d, callee, .. } => {
                 if !(sf.kind is FrameSiteKind.DirectCall) { fail BodyGap { reason: "site kind mismatch for BirOp.Call" } }
                 let ti: u64 = fn_row_or_gap(memo.abi.functions, callee)?
-                (d, callee_abi(m, mut memo.abi, callee, m.functions[ti].function).ret)
+                (Option.Some(d), callee_abi(m, mut memo.abi, callee, m.functions[ti].function).ret)
             },
             BirOp.CallFn { dst: d, callee, .. } => {
                 if !(sf.kind is FrameSiteKind.IndirectCall) { fail BodyGap { reason: "site kind mismatch for BirOp.CallFn" } }
                 match m.types[body_reg_ty(c, callee).to_u64()] {
-                    BirTypeNode.Fn { params, ret } | BirTypeNode.Closure { params, ret } => (d, for_fn_type(m, mut memo.abi, params, ret).ret),
+                    BirTypeNode.Fn { params, ret } | BirTypeNode.Closure { params, ret } => (Option.Some(d), for_fn_type(m, mut memo.abi, params, ret).ret),
                     _ => fail BodyGap { reason: "CallFn callee is not a function value" },
                 }
             },
-            _ => fail BodyGap { reason: "continuation site opcode is not Call or CallFn" },
+            BirOp.CCall { dst: d, sig, .. } => {
+                if !(sf.kind is FrameSiteKind.HostCall) || !sig.may_suspend { fail BodyGap { reason: "site kind mismatch for suspending BirOp.CCall" } }
+                (Option.Some(d), return_abi(m, mut memo.abi, body_reg_ty(c, d)))
+            },
+            BirOp.Park { op: ParkOp.Wait, .. } => {
+                if !(sf.kind is FrameSiteKind.DirectPark) { fail BodyGap { reason: "site kind mismatch for BirOp.Park" } }
+                (Option.None, RetAbi.Scalar { value: AbiValue.Scalar { scalar: BirScalar.U8 } })
+            },
+            _ => fail BodyGap { reason: "continuation site opcode is not Call, CallFn, suspending CCall, or Park.Wait" },
         }
-        if req.site_dst_slots[si] is Option.Some(sl) {
-            let slu: u64 = sl.to_u64()
-            let rty: u32 = body_reg_ty(c, dst)
-            if slu >= ns || slot_cells[slu].ptr.len() == 0u64 {
-                fail BodyGap { reason: "site_dst_slot $sl lacks a SlotStorage.Ptr cell" }
-            }
-            let sdef = c.f.slots[slu]
-            if !(sdef.kind is BirSlotKind.Temp) || sdef.guarded || sdef.ty != rty {
-                fail BodyGap { reason: "site_dst_slot $sl must be an unguarded Temp slot matching dst type" }
-            }
-            if (m.types[rty.to_u64()] is BirTypeNode.Unit) || uses_reg_cell(m, mut memo.abi, rty) || !(call_ret is RetAbi.Scalar) {
-                fail BodyGap { reason: "site_dst_slot $sl requires a non-Unit non-cell Scalar return" }
-            }
-            if ii + 1u64 >= blk.insts.len() || !(blk.insts[ii + 1u64].ownership is Option.None) {
-                fail BodyGap { reason: "site_dst_slot $sl missing following bare StorePlace instruction" }
-            }
-            let ok_st: bool = match blk.insts[ii + 1u64].op {
-                BirOp.StorePlace { place: BirPlace { root, projections }, src } => root == sl && projections.len() == 0u64 && src == dst,
-                _ => false,
-            }
-            if !ok_st {
-                fail BodyGap { reason: "instruction after suspend call does not match StorePlace into site_dst_slot $sl" }
-            }
-        } else {
-            let rty: u32 = body_reg_ty(c, dst)
-            let is_unit: bool = m.types[rty.to_u64()] is BirTypeNode.Unit
-            let sz: u64 = type_size_align(m, mut memo.abi, rty).size
-            if reg_read[dst.to_u64()] && !is_unit && sz > 0u64 && !uses_reg_cell(m, mut memo.abi, rty) {
-                fail BodyGap { reason: "used non-cell scalar suspend-call dst $dst requires a demoted site_dst_slot" }
+        if dst_opt is Option.Some(dst) {
+            if req.site_dst_slots[si] is Option.Some(sl) {
+                let slu: u64 = sl.to_u64()
+                let rty: u32 = body_reg_ty(c, dst)
+                if slu >= ns || slot_cells[slu].ptr.len() == 0u64 {
+                    fail BodyGap { reason: "site_dst_slot $sl lacks a SlotStorage.Ptr cell" }
+                }
+                let sdef = c.f.slots[slu]
+                if !(sdef.kind is BirSlotKind.Temp) || sdef.guarded || sdef.ty != rty {
+                    fail BodyGap { reason: "site_dst_slot $sl must be an unguarded Temp slot matching dst type" }
+                }
+                if (m.types[rty.to_u64()] is BirTypeNode.Unit) || uses_reg_cell(m, mut memo.abi, rty) || !(call_ret is RetAbi.Scalar) {
+                    fail BodyGap { reason: "site_dst_slot $sl requires a non-Unit non-cell Scalar return" }
+                }
+                if ii + 1u64 >= blk.insts.len() || !(blk.insts[ii + 1u64].ownership is Option.None) {
+                    fail BodyGap { reason: "site_dst_slot $sl missing following bare StorePlace instruction" }
+                }
+                let ok_st: bool = match blk.insts[ii + 1u64].op {
+                    BirOp.StorePlace { place: BirPlace { root, projections }, src } => root == sl && projections.len() == 0u64 && src == dst,
+                    _ => false,
+                }
+                if !ok_st {
+                    fail BodyGap { reason: "instruction after suspend call does not match StorePlace into site_dst_slot $sl" }
+                }
+            } else {
+                let rty: u32 = body_reg_ty(c, dst)
+                let is_unit: bool = m.types[rty.to_u64()] is BirTypeNode.Unit
+                let sz: u64 = type_size_align(m, mut memo.abi, rty).size
+                if reg_read[dst.to_u64()] && !is_unit && sz > 0u64 && !uses_reg_cell(m, mut memo.abi, rty) {
+                    fail BodyGap { reason: "used non-cell scalar suspend-call dst $dst requires a demoted site_dst_slot" }
+                }
             }
         }
     }
 
-    // Verify every spilled reg/slot (including ZSTs) matches its exact type/size and guarded rules.
+    // Verify every spilled reg/slot (including ZSTs) matches its exact type/size.
     for fld in lay.fields {
         match fld.kind {
             FrameItemKind.Reg { id } => {
@@ -251,9 +258,6 @@ pub fn cont_bind_emit_plan(
             FrameItemKind.Slot { id } => {
                 let su: u64 = id.to_u64()
                 if su >= ns { fail BodyGap { reason: "spilled slot $id out of range" } }
-                if c.f.slots[su].guarded {
-                    fail BodyGap { reason: "guarded lexical slot $id cannot spill until occupancy flag restore is wired" }
-                }
                 let ty: u32 = c.f.slots[su].ty
                 if fld.ty != ty || fld.size != type_size_align(m, mut memo.abi, ty).size {
                     fail BodyGap { reason: "spilled slot $id field type/size mismatches slot layout" }
@@ -262,18 +266,18 @@ pub fn cont_bind_emit_plan(
                     fail BodyGap { reason: "spilled slot $id lacks a SlotStorage.Ptr cell" }
                 }
             },
-            FrameItemKind.DropFlags => fail BodyGap { reason: "DropFlags field not supported yet in cont_bind_emit_plan" },
-            FrameItemKind.ResumeTarget | FrameItemKind.None => (),
+            FrameItemKind.DropFlags | FrameItemKind.ResumeTarget | FrameItemKind.None => (),
         }
     }
 
+    let pal: u64 = ptr_bytes(target_ptr_width(c.target))
     let n_sites: u64 = lay.sites.len()
     let resume_slots: Vec<ContCell> = Vec.with_capacity(n_sites)
     for k in 0u64..n_sites {
         if cont_site_has_resume_target(lay, lay.sites[k]) {
             let nm: str = "%crt_slot_$k"
-            fe.allocas.push(IrAlloca { name: nm.clone(), ty: "ptr", align: 8u64 })
-            resume_slots.push(ContCell { ptr: nm, align: 8u64 })
+            fe.allocas.push(IrAlloca { name: nm.clone(), ty: "ptr", align: pal })
+            resume_slots.push(ContCell { ptr: nm, align: pal })
         } else {
             resume_slots.push(ContCell { ptr: "", align: 1u64 })
         }
@@ -285,6 +289,7 @@ pub fn cont_bind_emit_plan(
         reg_cells: move reg_cells,
         slot_cells: move slot_cells,
         resume_slots: move resume_slots,
+        site_has_interrupt_take: move site_has_interrupt_take,
     }
 }
 
@@ -301,7 +306,7 @@ pub fn cont_find_site_idx(plan: ContEmitPlan, block_id: u32, inst_idx: u64) -> O
 pub fn cont_make_active_call(m: BirModule, c: FnCtx, plan: ContEmitPlan, op: BirOp, site_idx: u64) -> ContActiveCall {
     let sid: u16 = plan.layout.sites[site_idx].state_id
     let dst_reg: Option<u32> = match op {
-        BirOp.Call { dst, .. } | BirOp.CallFn { dst, .. } => Option.Some(dst),
+        BirOp.Call { dst, .. } | BirOp.CallFn { dst, .. } | BirOp.CCall { dst, .. } => Option.Some(dst),
         _ => Option.None,
     }
     let dst_is_unit: bool = match dst_reg {
@@ -312,6 +317,11 @@ pub fn cont_make_active_call(m: BirModule, c: FnCtx, plan: ContEmitPlan, op: Bir
         Option.Some(sl) => (plan.slot_cells[sl.to_u64()].ptr.clone(), plan.slot_cells[sl.to_u64()].align),
         Option.None => ("", 1u64),
     }
+    let cancel_label: str = if target_is_wasm(c.target) && !plan.site_has_interrupt_take[site_idx] {
+        cont_site_labels(sid).cancel
+    } else {
+        ""
+    }
     ContActiveCall {
         state_id: sid,
         dst_reg,
@@ -319,6 +329,7 @@ pub fn cont_make_active_call(m: BirModule, c: FnCtx, plan: ContEmitPlan, op: Bir
         dst_slot_align,
         dst_is_unit,
         resume_slot_ptr: plan.resume_slots[site_idx].ptr.clone(),
+        cancel_label,
     }
 }
 
@@ -345,7 +356,7 @@ pub fn cont_emit_post_call_split(
     }
     let labels = cont_site_labels(ac.state_id)
     out.push("  br label %"); out.push(labels.check); out.push("\n")
-    cont_emit_park_check(mut out, mut fe, c, labels)?
+    cont_emit_park_check(mut out, mut fe, c, labels, ac.cancel_label)?
     out.push(labels.ok); out.push(":\n")
     if ac.dst_is_unit && ac.dst_reg is Option.Some(dr) {
         fe.frame.regs[dr.to_u64()] = "0"
@@ -433,18 +444,26 @@ pub fn cont_emit_all_site_blocks(
         let .Some(bi) = tf_block_idx(c.f, sf.site.block_id) else {
             fail BodyGap { reason: "continuation site block_id not found" }
         }
-        let op = c.f.blocks[bi].insts[sf.site.inst_idx.to_u64()].op
+        let ii: u64 = sf.site.inst_idx.to_u64()
+        let op = c.f.blocks[bi].insts[ii].op
+        let has_irq: bool = plan.site_has_interrupt_take[k]
         let reenter: ContReenter = match op {
             BirOp.Park { op: ParkOp.Wait, .. } => ContReenter.DirectPark,
-            BirOp.Call { dst, callee, .. } => {
+            BirOp.CCall { dst, sig, .. } => {
+                if !sig.may_suspend { fail BodyGap { reason: "non-suspending CCall at continuation site" } }
+                let ret_abi: RetAbi = return_abi(m, mut memo.abi, body_reg_ty(c, dst))
+                let (_, _, dest) = cont_build_result_dest(m, mut memo, c, fe, plan, k, dst, ret_abi)?
+                ContReenter.HostCall { ret_abi, dest, has_interrupt_take: has_irq }
+            },
+            BirOp.Call { dst, callee, args, .. } => {
                 let ti: u64 = fn_row_or_gap(memo.abi.functions, callee)?
                 let abi: FnAbi = callee_abi(m, mut memo.abi, callee, m.functions[ti].function)
                 let sym: str = memo_fn_symbol(m, memo, callee)?
                 let (sret_ty, sret_ptr, dest) = cont_build_result_dest(m, mut memo, c, fe, plan, k, dst, abi.ret)?
                 let blame: str = if abi.caller_site { fe_blame_sym(fe) } else { "" }
-                ContReenter.DirectCall { callee_sym: sym, abi, sret_ty, sret_ptr, dest, blame_ptr: blame }
+                ContReenter.DirectCall { callee_sym: sym, abi, sret_ty, sret_ptr, dest, blame_ptr: blame, repass_args: args.clone() }
             },
-            BirOp.CallFn { dst, callee, .. } => {
+            BirOp.CallFn { dst, callee, args, .. } => {
                 match m.types[body_reg_ty(c, callee).to_u64()] {
                     BirTypeNode.Fn { params, ret } | BirTypeNode.Closure { params, ret } => {
                         let abi: FnAbi = for_fn_type(m, mut memo.abi, params, ret)
@@ -455,16 +474,19 @@ pub fn cont_emit_all_site_blocks(
                         } else {
                             ContIndirectTarget.SpilledFnReg { callee_reg: callee }
                         }
-                        ContReenter.IndirectCall { target: tgt, abi, sret_ty, sret_ptr, dest, blame_ptr: blame }
+                        ContReenter.IndirectCall { target: tgt, abi, sret_ty, sret_ptr, dest, blame_ptr: blame, repass_args: args.clone() }
                     },
                     _ => fail BodyGap { reason: "CallFn callee is not a function value" },
                 }
             },
             _ => fail BodyGap { reason: "unsupported opcode at continuation site" },
         }
-        cont_emit_resume_block(
-            mut out, mut fe, c, m, plan.layout, k,
-            plan.reg_cells.view_of(), plan.slot_cells.view_of(), rs, no_df, reenter,
+        cont_emit_resume_block_with(
+            mut out, mut fe, c, m, mut memo, plan.layout, k,
+            plan.reg_cells.view_of(), plan.slot_cells.view_of(), rs, no_df, reenter, bi, ii,
         )?
+        if target_is_wasm(c.target) && !has_irq {
+            cont_emit_cancel_block(mut out, mut fe, c, m, mut memo, cont_site_labels(sf.state_id))?
+        }
     }
 }
