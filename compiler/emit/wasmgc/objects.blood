@@ -27,8 +27,36 @@ priv fn project(mut out: binfmt.ByteSink, p: Plan, def: u32, offset: u64) fails 
     field(mut out, ty, offset)
 }
 
+priv fn load_slot_value(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, slot: u32) fails { compiler.BodyGap } {
+    get(mut out, slot_id(p, slot))
+    if is_boxed_slot(p, f.def, slot) {
+        let cell_ty = mut_cell_type_id(m, p, f.slots[slot.to_u64()].ty)?
+        cast_ref(mut out, cell_ty)
+        field(mut out, cell_ty, 0)
+    }
+}
+
+priv fn store_slot_value(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, slot: u32) fails { compiler.BodyGap } {
+    let local = slot_id(p, slot)
+    if is_boxed_slot(p, f.def, slot) {
+        let sty = f.slots[slot.to_u64()].ty
+        let cell_ty = mut_cell_type_id(m, p, sty)?
+        let hold = scratch_for_val_ty(m, p, sty)?
+        set(mut out, hold)
+        get(mut out, local)
+        cast_ref(mut out, cell_ty)
+        get(mut out, hold)
+        if m.types[base_type(m, sty)] is .Struct || m.types[base_type(m, sty)] is .Enum || m.types[base_type(m, sty)] is .Tuple {
+            cast_ref(mut out, record_index(m, p, sty)?)
+        }
+        field_set(mut out, cell_ty, 0)
+    } else {
+        set(mut out, local)
+    }
+}
+
 priv fn load(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, place: compiler.BirPlace) fails { compiler.BodyGap } {
-    get(mut out, slot_id(p, place.root))
+    load_slot_value(mut out, m, p, f, place.root)?
     let ty = f.slots[place.root.to_u64()].ty
     for part in place.projections {
         ty = match part {
@@ -46,7 +74,7 @@ priv fn load(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compil
                 read_element(mut out, m, p, ty, scratch(p), reg(p, pos), elem_ty)?
                 elem_ty
             }
-            .Deref { elem_ty, mutable: false } => elem_ty
+            .Deref { elem_ty, .. } => elem_ty
             _ => fail compiler.BodyGap { reason: "unsupported projection" }
         }
     }
@@ -61,9 +89,7 @@ priv fn make_enum(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, def:
         if i >= start && i - start < fields.len() {
             get(mut out, reg(p, fields[i - start]))
         } else {
-            let ty = value_type(m, shape.fields[i])?
-            if ty == 0x6d { null_value(mut out, m, p, shape.fields[i])? }
-            else { constant(mut out, 0, ty == 0x7e) }
+            default_value(mut out, m, p, shape.fields[i])?
         }
     }
     gc(mut out, 0, id)
@@ -79,7 +105,7 @@ priv fn record_index(m: compiler.BirModule, p: Plan, ty: u32) -> u64 fails { com
 }
 
 priv fn writeback(m: compiler.BirModule, ty: u32) -> bool {
-    match m.types[ty.to_u64()] {
+    match m.types[base_type(m, ty)] {
         .Struct | .Scalar | .Bool | .Buf | .Str | .Enum | .Array | .Tuple => true
         _ => false
     }
@@ -87,27 +113,44 @@ priv fn writeback(m: compiler.BirModule, ty: u32) -> bool {
 
 // Keep records immutable even when an inout parameter is updated. Pass the
 // replacement back as an extra Wasm result on every exit, including failures.
-priv fn writebacks(m: compiler.BirModule, f: compiler.BirFunction) -> Vec<u32> {
-    [a.slot for a in f.params if a.convention is .Inout && writeback(m, a.ty)]
+// Captured mutable closure parameters mutate their shared MutCell in place
+// and do not need writeback results.
+priv fn writebacks_for(m: compiler.BirModule, p: Plan, def: u32, f: compiler.BirFunction) -> Vec<u32> {
+    [a.slot for a in f.params if a.convention is .Inout && writeback(m, a.ty) && !is_boxed_param(p, def, a.slot)]
+}
+
+priv fn proj_record_slot(m: compiler.BirModule, p: Plan, parent_ty: u32, proj: compiler.BirProj) -> (u64, u64, u64) fails { compiler.BodyGap } {
+    match proj {
+        .Field { field_idx, .. } => {
+            let id = record_index(m, p, parent_ty)?
+            (id, field_idx, p.shapes.values_view()[id].fields.len())
+        }
+        .Variant { variant_idx, field_idx, .. } => {
+            let def = nominal(m, parent_ty)?
+            let id = shape_index(p, def)?
+            let off = variant_offset(p, def, variant_idx)? + field_idx
+            (id, off, p.shapes.values_view()[id].fields.len() + 1)
+        }
+        _ => fail compiler.BodyGap { reason: "unsupported store projection" }
+    }
 }
 
 // Consume a replacement from the operand stack. Reconstruct the immutable
 // fields from the innermost one out, stopping at the last array or slot.
 // Each inout result sees the previous result's updated sibling fields.
 priv fn store(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, place: compiler.BirPlace) fails { compiler.BodyGap } {
-    let local = slot_id(p, place.root)
     if place.projections.is_empty() {
         for param in f.params {
-            if param.slot == place.root && param.convention is .Inout && !writeback(m, param.ty) {
+            if param.slot == place.root && param.convention is .Inout && !writeback(m, param.ty) && !is_boxed_param(p, f.def, param.slot) {
                 fail compiler.BodyGap { reason: "reassigning a mutable view" }
             }
         }
-        set(mut out, local)
+        store_slot_value(mut out, m, p, f, place.root)?
         return
     }
     let ty = compiler.place_ty(f, place)
     let tmp = scratch(p)
-    let value = tmp + match value_type(m, ty)? { 0x6d => 1u64, 0x7e => 3u64, _ => 2u64 }
+    let value = scratch_for_val_ty(m, p, ty)?
     set(mut out, value)
     let prefix = compiler.BirPlace { root: place.root, projections: [] }
     let start = 0u64
@@ -121,28 +164,39 @@ priv fn store(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compi
         array = array_id(m, p, compiler.place_ty(f, prefix))?
         load(mut out, m, p, f, prefix)?
         set(mut out, tmp)
-        span(mut out, array, tmp, reg(p, pos), 1)
-        address(mut out, array, tmp, reg(p, pos))
+        if p.heaps.has_byte && array == p.heaps.byte_arr {
+            get(mut out, tmp)
+            cast_ref(mut out, heap_byte_rw(p))
+            out.push_u8(0x1a)
+        }
+        span(mut out, p, array, tmp, reg(p, pos), 1)
+        address(mut out, p, array, tmp, reg(p, pos))
         prefix.projections.push(place.projections[start - 1])
     }
     for i in start..place.projections.len() {
-        let .Field { field_idx, .. } = place.projections[i] else { fail compiler.BodyGap { reason: "unsupported store projection" } }
-        let id = record_index(m, p, compiler.place_ty(f, prefix))?
-        for j in 0..field_idx { load(mut out, m, p, f, prefix)?; field(mut out, id, j) }
-        prefix.projections.push(place.projections[i])
+        let proj = place.projections[i]
+        if proj is .Deref {
+            prefix.projections.push(proj)
+            continue
+        }
+        let (id, slot_off, _) = proj_record_slot(m, p, compiler.place_ty(f, prefix), proj)?
+        for j in 0..slot_off { load(mut out, m, p, f, prefix)?; field(mut out, id, j) }
+        prefix.projections.push(proj)
     }
     get(mut out, value)
-    if m.types[ty.to_u64()] is .Struct || m.types[ty.to_u64()] is .Enum || m.types[ty.to_u64()] is .Tuple {
+    let base_ty = base_type(m, ty)
+    if m.types[base_ty] is .Struct || m.types[base_ty] is .Enum || m.types[base_ty] is .Tuple {
         cast_ref(mut out, record_index(m, p, ty)?)
     }
     while prefix.projections.len() > start {
-        let .Ok(.Field { field_idx, .. }) = (try prefix.projections.pop()) else { fail compiler.BodyGap { reason: "invalid field store" } }
-        let id = record_index(m, p, compiler.place_ty(f, prefix))?
-        for j in (field_idx + 1)..p.shapes.values_view()[id].fields.len() {
+        let .Ok(proj) = (try prefix.projections.pop()) else { fail compiler.BodyGap { reason: "invalid field store" } }
+        if proj is .Deref { continue }
+        let (id, slot_off, total_fields) = proj_record_slot(m, p, compiler.place_ty(f, prefix), proj)?
+        for j in (slot_off + 1)..total_fields {
             load(mut out, m, p, f, prefix)?
             field(mut out, id, j)
         }
         gc(mut out, 0, id)
     }
-    if start > 0 { gc(mut out, 14, array) } else { set(mut out, local) }
+    if start > 0 { gc(mut out, 14, array) } else { store_slot_value(mut out, m, p, f, place.root)? }
 }

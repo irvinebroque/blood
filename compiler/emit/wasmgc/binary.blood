@@ -22,6 +22,16 @@ priv fn constant(mut out: binfmt.ByteSink, bits: u64, wide: bool) {
     }
 }
 
+priv fn constant_f32(mut out: binfmt.ByteSink, bits: u64) {
+    out.push_u8(0x43)
+    for k in 0..4u64 { out.push_u8(((bits >> (k * 8u64)) & 255u64).to_u8()) }
+}
+
+priv fn constant_f64(mut out: binfmt.ByteSink, bits: u64) {
+    out.push_u8(0x44)
+    for k in 0..8u64 { out.push_u8(((bits >> (k * 8u64)) & 255u64).to_u8()) }
+}
+
 priv fn get(mut out: binfmt.ByteSink, local: u64) {
     out.push_u8(0x20)
     index(mut out, local)
@@ -30,6 +40,21 @@ priv fn get(mut out: binfmt.ByteSink, local: u64) {
 priv fn set(mut out: binfmt.ByteSink, local: u64) {
     out.push_u8(0x21)
     index(mut out, local)
+}
+
+priv fn tee(mut out: binfmt.ByteSink, local: u64) {
+    out.push_u8(0x22)
+    index(mut out, local)
+}
+
+priv fn global_get(mut out: binfmt.ByteSink, idx: u64) {
+    out.push_u8(0x23)
+    index(mut out, idx)
+}
+
+priv fn global_set(mut out: binfmt.ByteSink, idx: u64) {
+    out.push_u8(0x24)
+    index(mut out, idx)
 }
 
 priv fn gc(mut out: binfmt.ByteSink, op: u8, ty: u64) {
@@ -41,6 +66,16 @@ priv fn gc(mut out: binfmt.ByteSink, op: u8, ty: u64) {
 priv fn field(mut out: binfmt.ByteSink, ty: u64, offset: u64) {
     gc(mut out, 2, ty)
     index(mut out, offset)
+}
+
+priv fn field_set(mut out: binfmt.ByteSink, ty: u64, offset: u64) {
+    gc(mut out, 5, ty)
+    index(mut out, offset)
+}
+
+priv fn ref_test(mut out: binfmt.ByteSink, ty: u64) {
+    out.push_bytes([0xfb, 0x14])
+    binfmt.push_sleb128(mut out, ty.to_i64())
 }
 
 priv fn guard(mut out: binfmt.ByteSink) {

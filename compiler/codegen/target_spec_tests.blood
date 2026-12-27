@@ -55,6 +55,7 @@ priv fn ts_all_fixtures() -> Vec<TargetSpecFixture> {
         TargetSpecFixture { id: TargetId.Aarch64Windows, llvm: LlvmTarget.Aarch64Windows, env: ParsedEnv.Msvc, triple: "aarch64-pc-windows-msvc", runtime: TargetRuntime.Windows { crt: WindowsCrt.Msvc }, fp16: Fp16Mode.CoffHalfComdat, stderr: StderrSink.WinWriteFile, errno: ErrnoProvider.Host(ErrnoKind.MsvcErrno), errno_sym: "_errno" },
         TargetSpecFixture { id: TargetId.Wasm32Unknown, llvm: LlvmTarget.Wasm32Unknown, env: ParsedEnv.Wasm, triple: "wasm32-unknown-unknown", runtime: TargetRuntime.Freestanding, fp16: Fp16Mode.FreestandingI32, stderr: StderrSink.Noop, errno: ErrnoProvider.FreestandingStub, errno_sym: "__errno_location" },
         TargetSpecFixture { id: TargetId.Wasm32Wasi, llvm: LlvmTarget.Wasm32Wasi, env: ParsedEnv.Wasm, triple: "wasm32-wasip1", runtime: TargetRuntime.WasiP1, fp16: Fp16Mode.FreestandingI32, stderr: StderrSink.WasiFdWrite, errno: ErrnoProvider.WasiWeakLocation, errno_sym: "__errno_location" },
+        TargetSpecFixture { id: TargetId.WasmGc, llvm: LlvmTarget.Wasm32Unknown, env: ParsedEnv.WasmGc, triple: "wasm32-unknown-wasmgc", runtime: TargetRuntime.WasmGc, fp16: Fp16Mode.FreestandingI32, stderr: StderrSink.Noop, errno: ErrnoProvider.FreestandingStub, errno_sym: "__errno_location" },
         ts_posix_fixture(
             .Aarch64Ios, .Aarch64Ios, .Darwin, "arm64-apple-ios17.4",
             .Darwin, .Default, .DarwinError, "__error",
@@ -93,9 +94,9 @@ priv fn ts_all_fixtures() -> Vec<TargetSpecFixture> {
     ]
 }
 
-test "TARGET_SPECS matches the declarative fixture for all 20 supported targets" {
+test "TARGET_SPECS matches the declarative fixture for all 21 supported targets" {
     let fixtures = ts_all_fixtures()
-    assert TARGET_SPECS.len() == 20u64
+    assert TARGET_SPECS.len() == 21u64
     assert fixtures.len() == TARGET_SPECS.len()
     let gnu2_count: u64 = 0u64
     for i in 0u64..TARGET_SPECS.len() {
@@ -143,14 +144,15 @@ test "TARGET_SPECS matches the declarative fixture for all 20 supported targets"
     assert !(errno_provider(target_spec(TargetId.Wasm32Unknown).runtime) is ErrnoProvider.Host(_))
 }
 
-test "target_id_from_parsed agrees with triple_env_matches across all 108 target/env pairs" {
-    let envs: [ParsedEnv; 6] = [
+test "target_id_from_parsed agrees with triple_env_matches across all 126 target/env pairs" {
+    let envs: [ParsedEnv; 7] = [
         ParsedEnv.Darwin,
         ParsedEnv.Gnu,
         ParsedEnv.Msvc,
         ParsedEnv.Wasm,
         ParsedEnv.Musl,
         ParsedEnv.Android,
+        ParsedEnv.WasmGc,
     ]
     let valid_count: u64 = 0u64
     for p in TARGET_PROFILES {

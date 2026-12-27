@@ -626,3 +626,37 @@ test "suspend_analysis: park_suspends=false ignores Park and def lock/try-lock b
     assert a.violations[0u64].fn_def == d_held && a.violations[0u64].kind == SuspendBarrierKind.MutexHeld
     assert a.violations[1u64].fn_def == d_try_bad && a.violations[1u64].kind == SuspendBarrierKind.MutexHeld
 }
+
+test "suspend_analysis: interprocedural lock acquire/release helper propagates MutexHeld" {
+    let w = empty_wire()
+    let m = w.module
+    m.types = [.Unit]
+    let d_acq = spush_ref(mut m, symbol_hash(public_symbol("demo.raw_lock")))
+    let d_rel = spush_ref(mut m, symbol_hash(public_symbol("demo.raw_unlock")))
+    let d_wrap_acq = spush_ref(mut m, symbol_hash(public_symbol("demo.wrap_lock")))
+    let d_wrap_rel = spush_ref(mut m, symbol_hash(public_symbol("demo.wrap_unlock")))
+    let d_host = spush_ref(mut m, symbol_hash(public_symbol("demo.host_wait")))
+    let d_caller_bad = spush_ref(mut m, symbol_hash(public_symbol("demo.caller_bad")))
+    let d_caller_ok = spush_ref(mut m, symbol_hash(public_symbol("demo.caller_ok")))
+
+    m.functions.push(sfn(d_wrap_acq, [sret(0u32, [si(BirOp.Call { dst: 0u32, callee: d_acq, args: [] })])]))
+    m.functions.push(sfn(d_wrap_rel, [sret(0u32, [si(BirOp.Call { dst: 0u32, callee: d_rel, args: [] })])]))
+    m.functions.push(sfn(d_caller_bad, [sret(0u32, [
+        si(BirOp.Call { dst: 0u32, callee: d_wrap_acq, args: [] }),
+        si(BirOp.Call { dst: 1u32, callee: d_host, args: [] }),
+        si(BirOp.Call { dst: 2u32, callee: d_wrap_rel, args: [] }),
+    ])]))
+    m.functions.push(sfn(d_caller_ok, [sret(0u32, [
+        si(BirOp.Call { dst: 0u32, callee: d_wrap_acq, args: [] }),
+        si(BirOp.Call { dst: 1u32, callee: d_wrap_rel, args: [] }),
+        si(BirOp.Call { dst: 2u32, callee: d_host, args: [] }),
+    ])]))
+
+    let cfg = SuspendConfig { unknown_extern_suspends: false, park_suspends: false }
+    cfg.def_leaf.insert(d_host)
+    cfg.def_lock_acquire.insert(d_acq)
+    cfg.def_lock_release.insert(d_rel)
+    let a = suspend_analysis_run(m, cfg)
+    assert a.violations.len() == 1u64
+    assert a.violations[0u64].fn_def == d_caller_bad && a.violations[0u64].kind == SuspendBarrierKind.MutexHeld
+}

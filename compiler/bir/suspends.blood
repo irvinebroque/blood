@@ -475,12 +475,12 @@ priv fn arena_entry_states(f: BirFunction) -> Vec<ArenaState> {
     states
 }
 
-/// Lock/lease delta for `callee`: `+1` = unconditional acquire, `+2` = conditional `try_*` acquire,
-/// `-1` = release, `0` = unrelated.
-priv fn susp_mutex_delta(m: BirModule, cfg: SuspendConfig, callee: u32) -> i32 {
-    if cfg.def_lock_acquire.contains(callee) { return 1i32 }
-    if cfg.def_try_lock_acquire.contains(callee) { return 2i32 }
-    if cfg.def_lock_release.contains(callee) { return -1i32 }
+/// Lock/lease delta for `callee` including interprocedural summaries from `fn_lock_delta`:
+/// `+1` = unconditional acquire, `+2` = conditional `try_*` acquire, `-1` = release, `0` = neutral.
+priv fn susp_mutex_delta_with(m: BirModule, config: SuspendConfig, callee: u32, def_to_idx: Map<u32, u64>, fn_lock_delta: [i32]) -> i32 {
+    if config.def_lock_acquire.contains(callee) { return 1i32 }
+    if config.def_try_lock_acquire.contains(callee) { return 2i32 }
+    if config.def_lock_release.contains(callee) { return -1i32 }
     if ref_sym_for_def(m, callee) is .Some(sym) {
         if sym == SUSP_MUTEX_LOCK_LINKED_SYM || sym == SUSP_MUTEX_LOCK_LINKED_STD_SYM
             || sym == SUSP_MUTEX_LOCK_AT_LINKED_STD_SYM || sym == SUSP_MUTEX_LOCK_AT_SYM
@@ -498,13 +498,16 @@ priv fn susp_mutex_delta(m: BirModule, cfg: SuspendConfig, callee: u32) -> i32 {
             return -1i32
         }
     }
+    if map_get_u64(def_to_idx, callee) is .Some(ci) && ci < fn_lock_delta.len() {
+        return fn_lock_delta[ci]
+    }
     0i32
 }
 
-priv fn fn_has_mutex_ops(m: BirModule, cfg: SuspendConfig, f: BirFunction) -> bool {
+priv fn fn_has_mutex_ops(m: BirModule, config: SuspendConfig, f: BirFunction, def_to_idx: Map<u32, u64>, fn_lock_delta: [i32]) -> bool {
     for blk in f.blocks {
         for inst in blk.insts {
-            if inst.op is BirOp.Call { callee, .. } && susp_mutex_delta(m, cfg, callee) != 0i32 {
+            if inst.op is BirOp.Call { callee, .. } && susp_mutex_delta_with(m, config, callee, def_to_idx, fn_lock_delta) != 0i32 {
                 return true
             }
         }
@@ -547,7 +550,7 @@ priv struct MutexDepths {
 /// when the block (or an immediate `Jump` target carrying the result slot) branches directly on
 /// the `won` boolean or `BoxClaim.Claimed` (variant `0`) tag; otherwise they fail closed (`+1` on
 /// all outgoing edges).
-priv fn mutex_entry_depths(m: BirModule, cfg: SuspendConfig, f: BirFunction) -> MutexDepths {
+priv fn mutex_entry_depths(m: BirModule, config: SuspendConfig, f: BirFunction, def_to_idx: Map<u32, u64>, fn_lock_delta: [i32]) -> MutexDepths {
     let nb: u64 = f.blocks.len()
     let id_to_idx: Map<u32, u64> = Map.with_capacity(nb)
     for bi in 0u64..nb { id_to_idx.insert(f.blocks[bi].id, bi) }
@@ -585,7 +588,7 @@ priv fn mutex_entry_depths(m: BirModule, cfg: SuspendConfig, f: BirFunction) -> 
         for inst in blk.insts {
             match inst.op {
                 BirOp.Call { dst, callee, .. } => {
-                    let delta: i32 = susp_mutex_delta(m, cfg, callee)
+                    let delta: i32 = susp_mutex_delta_with(m, config, callee, def_to_idx, fn_lock_delta)
                     if delta == 1i32 {
                         d = mutex_depth_inc(d)
                     } else if delta == 2i32 {
@@ -745,7 +748,32 @@ priv fn mutex_entry_depths(m: BirModule, cfg: SuspendConfig, f: BirFunction) -> 
     MutexDepths { entry, carry }
 }
 
-pub fn suspend_analysis_run(m: BirModule, cfg: SuspendConfig) -> SuspendAnalysis {
+/// Summarizes the net lock effect of `f` across reachable `Return` blocks so callers inherit
+/// helper acquire/release wrappers (`+1` if any return exits with held lock > 0, `-1` if `f`
+/// releases without acquiring on every reachable return, else `0`).
+priv fn fn_summary_lock_delta(m: BirModule, config: SuspendConfig, f: BirFunction, reach: [bool], def_to_idx: Map<u32, u64>, fn_lock_delta: [i32]) -> i32 {
+    if !fn_has_mutex_ops(m, config, f, def_to_idx, fn_lock_delta) { return 0i32 }
+    let m_info = mutex_entry_depths(m, config, f, def_to_idx, fn_lock_delta)
+    let exits_locked: bool = false
+    let any_acquire: bool = false
+    let any_release: bool = false
+    for bi in 0u64..f.blocks.len() {
+        if bi >= reach.len() || !reach[bi] { continue }
+        let blk = f.blocks[bi]
+        let d: i32 = if !(m_info.carry[bi] is TryCarry.None) { mutex_depth_inc(m_info.entry[bi]) } else { m_info.entry[bi] }
+        for inst in blk.insts {
+            if inst.op is BirOp.Call { callee, .. } {
+                let delta = susp_mutex_delta_with(m, config, callee, def_to_idx, fn_lock_delta)
+                if delta > 0i32 { any_acquire = true; d = mutex_depth_inc(d) }
+                else if delta < 0i32 { any_release = true; d = mutex_depth_dec(d) }
+            }
+        }
+        if blk.term is BirTerminator.Return && d > 0i32 { exits_locked = true }
+    }
+    if exits_locked { 1i32 } else if any_release && !any_acquire { -1i32 } else { 0i32 }
+}
+
+pub fn suspend_analysis_run(m: BirModule, config: SuspendConfig) -> SuspendAnalysis {
     let n: u64 = m.functions.len()
     let def_to_idx: Map<u32, u64> = Map.with_capacity(n)
     for i in 0u64..n {
@@ -769,7 +797,7 @@ pub fn suspend_analysis_run(m: BirModule, cfg: SuspendConfig) -> SuspendAnalysis
         let stub: bool = bir_fn_is_signature_stub(f)
         is_stub[i] = stub
         if stub {
-            let ext = classify_external_callee(m, cfg, fn_def)
+            let ext = classify_external_callee(m, config, fn_def)
             if !(ext is SuspendReason.None) {
                 may_suspend[i] = true
                 reasons[i] = ext
@@ -778,7 +806,7 @@ pub fn suspend_analysis_run(m: BirModule, cfg: SuspendConfig) -> SuspendAnalysis
             continue
         }
         // Always check explicit leaf/built-in seeds even when a body is present (e.g. fiber_yield).
-        let seed = classify_explicit_seed(m, cfg, fn_def)
+        let seed = classify_explicit_seed(m, config, fn_def)
         if !(seed is SuspendReason.None) {
             may_suspend[i] = true
             reasons[i] = seed
@@ -790,7 +818,7 @@ pub fn suspend_analysis_run(m: BirModule, cfg: SuspendConfig) -> SuspendAnalysis
             for ii in 0u64..blk.insts.len() {
                 match blk.insts[ii].op {
                     BirOp.Park { op: ParkOp.Wait, .. } => {
-                        if cfg.park_suspends && !may_suspend[i] {
+                        if config.park_suspends && !may_suspend[i] {
                             may_suspend[i] = true
                             reasons[i] = SuspendReason.LeafPark
                         }
@@ -803,7 +831,7 @@ pub fn suspend_analysis_run(m: BirModule, cfg: SuspendConfig) -> SuspendAnalysis
                     },
                     BirOp.CallFn { .. } => {
                         let site = SuspendCallSite { fn_def, block_id: blk.id, inst_idx: ii.to_u32() }
-                        if cfg.unknown_indirect_suspends && !cfg.sync_call_sites.contains(site) && !may_suspend[i] {
+                        if config.unknown_indirect_suspends && !config.sync_call_sites.contains(site) && !may_suspend[i] {
                             may_suspend[i] = true
                             reasons[i] = SuspendReason.IndirectCall
                         }
@@ -815,7 +843,7 @@ pub fn suspend_analysis_run(m: BirModule, cfg: SuspendConfig) -> SuspendAnalysis
                             match map_get_u64(def_to_idx, resolved) {
                                 .Some(dst) => { edge_targets.push(dst) },
                                 .None => {
-                                    let ext = classify_external_callee(m, cfg, resolved)
+                                    let ext = classify_external_callee(m, config, resolved)
                                     if !(ext is SuspendReason.None) && !may_suspend[i] {
                                         may_suspend[i] = true
                                         reasons[i] = ext
@@ -875,6 +903,18 @@ pub fn suspend_analysis_run(m: BirModule, cfg: SuspendConfig) -> SuspendAnalysis
         }
     }
 
+    // Pass 2b: propagate interprocedural lock acquire/release deltas in reverse topological SCC order.
+    let fn_lock_delta: Vec<i32> = Vec.filled(n, 0i32)
+    for ci in 0u64..num_sccs {
+        let lo: u64 = sccs.at[ci]
+        let hi: u64 = sccs.at[ci + 1u64]
+        for mi in lo..hi {
+            let u: u64 = sccs.members[mi]
+            if is_stub[u] { continue }
+            fn_lock_delta[u] = fn_summary_lock_delta(m, config, m.functions[u].function, all_reach[u].view_of(), def_to_idx, fn_lock_delta.view_of())
+        }
+    }
+
     // Pass 3: collect per-function suspending sites and check Arena / SyncCallback / ForeignCallback.
     let suspend_sites: Vec<SuspendSite> = Vec.new()
     let site_start: Vec<u64> = Vec.with_capacity(n + 1u64)
@@ -883,7 +923,7 @@ pub fn suspend_analysis_run(m: BirModule, cfg: SuspendConfig) -> SuspendAnalysis
         let fn_sites_lo: u64 = suspend_sites.len()
         site_start.push(fn_sites_lo)
         let fn_def: u32 = m.functions[i].def
-        let is_sync_fn: bool = cfg.sync_only_defs.contains(fn_def)
+        let is_sync_fn: bool = config.sync_only_defs.contains(fn_def)
         let f = m.functions[i].function
         if is_stub[i] {
             if is_sync_fn && may_suspend[i] {
@@ -896,8 +936,8 @@ pub fn suspend_analysis_run(m: BirModule, cfg: SuspendConfig) -> SuspendAnalysis
         let reach = all_reach[i]
         let track_arena: bool = may_suspend[i] && arena_has_ops(f)
         let a_states: Vec<ArenaState> = if track_arena { arena_entry_states(f) } else { [] }
-        let track_mutex: bool = may_suspend[i] && fn_has_mutex_ops(m, cfg, f)
-        let m_info: MutexDepths = if track_mutex { mutex_entry_depths(m, cfg, f) } else { MutexDepths { entry: [], carry: [] } }
+        let track_mutex: bool = may_suspend[i] && fn_has_mutex_ops(m, config, f, def_to_idx, fn_lock_delta.view_of())
+        let m_info: MutexDepths = if track_mutex { mutex_entry_depths(m, config, f, def_to_idx, fn_lock_delta.view_of()) } else { MutexDepths { entry: [], carry: [] } }
         for bi in 0u64..f.blocks.len() {
             if !reach[bi] { continue }
             let blk = f.blocks[bi]
@@ -917,7 +957,7 @@ pub fn suspend_analysis_run(m: BirModule, cfg: SuspendConfig) -> SuspendAnalysis
                     }
                 }
                 if track_mutex && op is BirOp.Call { callee, .. } {
-                    let delta: i32 = susp_mutex_delta(m, cfg, callee)
+                    let delta: i32 = susp_mutex_delta_with(m, config, callee, def_to_idx, fn_lock_delta.view_of())
                     if delta > 0i32 {
                         m_depth = mutex_depth_inc(m_depth)
                     } else if delta < 0i32 {
@@ -932,7 +972,7 @@ pub fn suspend_analysis_run(m: BirModule, cfg: SuspendConfig) -> SuspendAnalysis
                                 .Some(cb_def) => {
                                     let cb_reason: SuspendReason = match map_get_u64(def_to_idx, cb_def) {
                                         .Some(ci) => if may_suspend[ci] { SuspendReason.TransitiveCall { callee_def: cb_def } } else { SuspendReason.None },
-                                        .None => classify_external_callee(m, cfg, cb_def),
+                                        .None => classify_external_callee(m, config, cb_def),
                                     }
                                     if !(cb_reason is SuspendReason.None) {
                                         violations.push(SuspendBarrierViolation {
@@ -961,8 +1001,8 @@ pub fn suspend_analysis_run(m: BirModule, cfg: SuspendConfig) -> SuspendAnalysis
                     SuspendReason.LeafHostImport
                 } else {
                     match op {
-                        BirOp.Park { op: ParkOp.Wait, .. } => if cfg.park_suspends { SuspendReason.LeafPark } else { SuspendReason.None },
-                        BirOp.CallFn { .. } => if !cfg.unknown_indirect_suspends || cfg.sync_call_sites.contains(site) { SuspendReason.None } else { SuspendReason.IndirectCall },
+                        BirOp.Park { op: ParkOp.Wait, .. } => if config.park_suspends { SuspendReason.LeafPark } else { SuspendReason.None },
+                        BirOp.CallFn { .. } => if !config.unknown_indirect_suspends || config.sync_call_sites.contains(site) { SuspendReason.None } else { SuspendReason.IndirectCall },
                         BirOp.Call { callee, .. } => {
                             collect_call_targets(f, callee, mut targets_buf)
                             let found_r: SuspendReason = SuspendReason.None
@@ -970,7 +1010,7 @@ pub fn suspend_analysis_run(m: BirModule, cfg: SuspendConfig) -> SuspendAnalysis
                                 let resolved: u32 = targets_buf[ti]
                                 let r: SuspendReason = match map_get_u64(def_to_idx, resolved) {
                                     .Some(dst) => if may_suspend[dst] { SuspendReason.TransitiveCall { callee_def: resolved } } else { SuspendReason.None },
-                                    .None => classify_external_callee(m, cfg, resolved),
+                                    .None => classify_external_callee(m, config, resolved),
                                 }
                                 if !(r is SuspendReason.None) { found_r = r; break }
                             }
@@ -1007,16 +1047,16 @@ pub fn suspend_analysis_run(m: BirModule, cfg: SuspendConfig) -> SuspendAnalysis
         }
     }
     // External / ref-only sync_only_defs absent from m.functions still need barrier checking.
-    if !cfg.sync_only_defs.is_empty() {
+    if !config.sync_only_defs.is_empty() {
         let ext_sync: Vec<u32> = Vec.new()
-        for d in cfg.sync_only_defs.items_view() {
+        for d in config.sync_only_defs.items_view() {
             if map_get_u64(def_to_idx, d) is .None { ext_sync.push(d) }
         }
         if !ext_sync.is_empty() {
             ext_sync.sort()
             for ei in 0u64..ext_sync.len() {
                 let fn_def: u32 = ext_sync[ei]
-                let reason: SuspendReason = classify_external_callee(m, cfg, fn_def)
+                let reason: SuspendReason = classify_external_callee(m, config, fn_def)
                 if !(reason is SuspendReason.None) {
                     violations.push(SuspendBarrierViolation {
                         fn_def, block_id: 0u32, inst_idx: 0u32, kind: SuspendBarrierKind.SyncCallback, reason,
@@ -1032,7 +1072,7 @@ pub fn suspend_analysis_run(m: BirModule, cfg: SuspendConfig) -> SuspendAnalysis
 
 /// Runs [[suspend_analysis_run]] over `m` with `f` guaranteed present as the non-stub body for
 /// `f.def` (used by per-unit emission where `m.functions[0]` may hold `self_stub_fn(f)`).
-pub fn suspend_analysis_run_fn(m: BirModule, f: BirFunction, cfg: SuspendConfig) -> SuspendAnalysis {
+pub fn suspend_analysis_run_fn(m: BirModule, f: BirFunction, config: SuspendConfig) -> SuspendAnalysis {
     let fns: Vec<BirFunctionEntry> = Vec.with_capacity(m.functions.len() + 1u64)
     let replaced: bool = false
     for entry in m.functions {
@@ -1049,7 +1089,7 @@ pub fn suspend_analysis_run_fn(m: BirModule, f: BirFunction, cfg: SuspendConfig)
         consts: [],
         ..m.clone()
     }
-    suspend_analysis_run(m_one, cfg)
+    suspend_analysis_run(m_one, config)
 }
 
 /// Human-readable description of a [[SuspendBarrierViolation]] for compile-time diagnostics.

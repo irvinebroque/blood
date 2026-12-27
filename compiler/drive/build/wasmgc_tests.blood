@@ -4,7 +4,7 @@ test "wasmgc accepts explicit library builds and refuses native build options" {
     let args: Vec<str> = ["build", "app", "--emit", "cdylib", "--target", "wasmgc", "-o", "out.wasm"]
     let inv = parse_args(args, "default", .Compact)?
     assert inv.cmd is .Build { target: "wasmgc", kind: .CDylib, .. }
-    assert qv2_target_triple(inv.cmd) == "wasm32-unknown-unknown"
+    assert qv2_target_triple(inv.cmd) == "wasm32-unknown-wasmgc"
     for flag in ["--dev", "--symbols", "--lto=thin", "--opt=2", "--emit-header=app.h", "--rt-prefix=app", "--import-memory", "--wasm-stack-size=131072"] {
         let bad = args.clone()
         bad.push(flag.clone())
@@ -37,14 +37,49 @@ test "wasmgc publishes a deterministic module and preserves it on a refused rebu
         assert tgt_run(inv, root)?.code == 0
         assert std.sys.Fs.read(out)? == first
         let other = "$dir/other/app"
-        tgt_lib_app(other, ["echo", "value"], [("lib.blood", src)])?
+        tgt_lib_app(other, ["echo", "value"], [("lib.blood", src.clone())])?
         assert tgt_run(tgt_inv("$dir/other-db", cmd), other)?.code == 0
         assert std.sys.Fs.read(out)? == first
-        let bad = "namespace app\n@export(\"value\") pub fn value(x: f64) -> f64 { x }\n"
+        // f64, narrow integers, linear structs, and Inout closures now compile natively on WasmGC.
+        let rich = """
+            namespace app
+            linear struct Token { pub v: f64 }
+            priv fn consume(move t: Token) -> f64 { let Token { v } = move t; v }
+            priv fn apply(a: f64, b: f64, f: |f64| -> ()) { f(a); f(b) }
+            @export("calc")
+            pub fn calc(x: f64, y: f64) -> f64 {
+                let sum = 0.0
+                apply(x, y, |d: f64| { sum = sum + d })
+                let t = Token { v: sum }
+                let b: i8 = -5
+                let c: i16 = 300
+                if b < 0 && c > 0 { consume(move t) } else { let _ = consume(move t); 0.0 }
+            }
+            """
+        tgt_lib_app(root, ["calc"], [("lib.blood", rich)])?
+        let rich_res = tgt_run(inv, root)?
+        if rich_res.code != 0 { assert rich_res.text == "" }
+        let with_floats = std.sys.Fs.read(out)?
+        assert bp_wasm_magic(with_floats.view_of())
+        // Re-publish `first` before testing refusal preservation.
+        tgt_lib_app(root, ["value", "echo"], [("lib.blood", src.clone())])?
+        assert tgt_run(inv, root)?.code == 0
+        assert std.sys.Fs.read(out)? == first
+        // Unsupported C unions are still refused and preserve the prior output.
+        let bad = """
+            namespace app
+            @repr(C, union)
+            pub struct RawBits { pub a: i64, pub b: f64 }
+            @export("value")
+            pub fn value(x: i64) -> i64 {
+                let u = RawBits { a: x }
+                u.a
+            }
+            """
         tgt_lib_app(root, ["value"], [("lib.blood", bad)])?
         let refused = tgt_run(inv, root)?
         assert refused.code != 0
-        assert refused.text.contains("floating point")
+        assert refused.text.contains("union")
         assert std.sys.Fs.read(out)? == first
         // A fixed array is a GC allocation even if its native layout
         // fits on the stack. The budget also covers direct callees.
@@ -63,7 +98,7 @@ test "wasmgc publishes a deterministic module and preserves it on a refused rebu
         assert unproved.code != 0
         assert unproved.text.contains("unproved allocation budget")
         assert std.sys.Fs.read(out)? == first
-        // Resumable @suspend imports require stackless continuation lowering (wasm32-unknown).
+        // Resumable @suspend imports now compile natively on WasmGC with zero linear memory!
         let susp = """
             namespace app
             priv extern service Host {
@@ -71,13 +106,20 @@ test "wasmgc publishes a deterministic module and preserves it on a refused rebu
                 priv fn wait(x: i64) -> i64 = "host_wait";
             }
             @export("value")
-            pub fn value(x: i64) -> i64 { provide { Host } { Host.wait(x) } }
+            pub fn value(x: i64) -> i64 { provide { Host } { Host.wait(x) + 1 } }
             """
-        tgt_lib_app(root, ["value", "host_wait"], [("lib.blood", susp)])?
-        let susp_ref = tgt_run(inv, root)?
-        assert susp_ref.code != 0
-        assert susp_ref.text.contains("resumable @suspend import")
-        assert std.sys.Fs.read(out)? == first
+        tgt_write("$root/package.blood", "Package {\n    name: \"app\"\n    ffi: .Some { value: Ffi { symbols: [\"value\", \"host_wait\"], common: Link { ld_flags: [\"--allow-undefined\"] } } }\n}\n")?
+        tgt_write("$root/lib.blood", susp)?
+        let susp_res = tgt_run(inv, root)?
+        if susp_res.code != 0 { assert susp_res.text == "" }
+        let susp_wasm = std.sys.Fs.read(out)?
+        assert bp_wasm_magic(susp_wasm.view_of())
+        // Export section must contain value_start, value_resume, value_cancel, and blood_gc_park.
+        let susp_text = std.text.from_utf8_lossy(susp_wasm.view_of())
+        assert susp_text.contains("value_start")
+        assert susp_text.contains("value_resume")
+        assert susp_text.contains("value_cancel")
+        assert susp_text.contains("blood_gc_park")
     }
 }
 

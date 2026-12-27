@@ -1,66 +1,140 @@
 namespace blood.wasmgc
 
-// Each array type is immediately followed by its (data, offset, length)
-// descriptor. A view retains the array, even when its owner leaves scope.
+// Each non-byte array type is immediately followed by its (data, offset, length)
+// descriptor. Byte sequences use a 4-type WasmGC subtype hierarchy so reads
+// accept both immutable (`$RoBytes`) and mutable (`$RwBytes`) descriptors while
+// writes trap at the WasmGC type level on any `str` or read-only `[u8]`.
 priv fn sequence_type(mut out: binfmt.ByteSink, id: u64, element: u8) {
     out.push_bytes([0x5e, element, 1, 0x5f, 3, 0x63])
     binfmt.push_sleb128(mut out, id.to_i64())
     out.push_bytes([1, 0x7f, 0, 0x7f, 1])
 }
 
+priv fn byte_sequence_fields(mut out: binfmt.ByteSink, arr_id: u64) {
+    out.push_bytes([0x5f, 3, 0x63])
+    binfmt.push_sleb128(mut out, arr_id.to_i64())
+    out.push_bytes([1, 0x7f, 0, 0x7f, 1])
+}
+
+priv fn byte_sequence_types(mut out: binfmt.ByteSink, arr_id: u64) {
+    // Emit all 4 byte sequence types inside ONE rec group (`0x4e 4`) so
+    // `$RoBytes` (pos 2) and `$RwBytes` (pos 3) are distinct canonical WasmGC
+    // types under iso-recursive typing with zero extra fields or overhead.
+    out.push_bytes([0x4e, 4])
+    // arr_id + 0: (array (mut i8))
+    out.push_bytes([0x5e, 0x78, 1])
+    // arr_id + 1: $Bytes = (sub (struct (mut (ref null arr)) i32 (mut i32)))
+    out.push_bytes([0x50, 0])
+    byte_sequence_fields(mut out, arr_id)
+    // arr_id + 2: $RoBytes = (sub final $Bytes (struct ...))
+    out.push_bytes([0x4f, 1])
+    index(mut out, arr_id + 1)
+    byte_sequence_fields(mut out, arr_id)
+    // arr_id + 3: $RwBytes = (sub final $Bytes (struct ...))
+    out.push_bytes([0x4f, 1])
+    index(mut out, arr_id + 1)
+    byte_sequence_fields(mut out, arr_id)
+}
+
+priv fn desc_read_type(p: Plan, id: u64) -> u64 { id + 1 }
+
+priv fn desc_rw_type(p: Plan, id: u64) -> u64 {
+    if p.heaps.has_byte && id == p.heaps.byte_arr { heap_byte_rw(p) } else { id + 1 }
+}
+
+priv fn desc_new_type(p: Plan, id: u64, writable: bool) -> u64 {
+    if p.heaps.has_byte && id == p.heaps.byte_arr {
+        if writable { heap_byte_rw(p) } else { heap_byte_ro(p) }
+    } else { id + 1 }
+}
 
 // Wrap a freshly constructed data array. Fixed arrays and lane values
 // share the representation used by buffers at offset zero.
-priv fn fixed_sequence(mut out: binfmt.ByteSink, id: u64, len: u64) {
+priv fn fixed_sequence_mut(mut out: binfmt.ByteSink, p: Plan, id: u64, len: u64, writable: bool) {
     constant(mut out, 0, false)
     constant(mut out, len, false)
-    gc(mut out, 0, id + 1)
+    gc(mut out, 0, desc_new_type(p, id, writable))
 }
 
-priv fn part(mut out: binfmt.ByteSink, id: u64, local: u64, offset: u64) {
+priv fn fixed_sequence(mut out: binfmt.ByteSink, p: Plan, id: u64, len: u64) {
+    fixed_sequence_mut(mut out, p, id, len, true)
+}
+
+priv fn emit_str_bytes(mut out: binfmt.ByteSink, mut p: Plan, value: str) {
+    let text = p.heaps.byte_arr
+    if value.len() == 0 {
+        constant(mut out, 0, false)
+        gc(mut out, 7, text)
+    } else if value.len() <= 4 {
+        for i in 0..value.len() { constant(mut out, value.byte(i).to_u64(), false) }
+        gc(mut out, 8, text)
+        index(mut out, value.len())
+    } else {
+        let off = data_pool_add_str(mut p.data, value)
+        emit_array_from_data(mut out, text, off, value.len())
+    }
+    fixed_sequence_mut(mut out, p, text, value.len(), false)
+}
+
+priv fn part(mut out: binfmt.ByteSink, p: Plan, id: u64, local: u64, offset: u64) {
+    let d = desc_read_type(p, id)
     get(mut out, local)
-    cast_ref(mut out, id + 1)
-    field(mut out, id + 1, offset)
+    cast_ref(mut out, d)
+    field(mut out, d, offset)
 }
 
-priv fn length(mut out: binfmt.ByteSink, id: u64) {
-    cast_ref(mut out, id + 1)
-    field(mut out, id + 1, 2)
+priv fn length(mut out: binfmt.ByteSink, p: Plan, id: u64) {
+    let d = desc_read_type(p, id)
+    cast_ref(mut out, d)
+    field(mut out, d, 2)
     out.push_u8(0xad)
 }
 
-priv fn address(mut out: binfmt.ByteSink, id: u64, source: u64, pos: u64) {
-    part(mut out, id, source, 0)
-    part(mut out, id, source, 1)
+priv fn address(mut out: binfmt.ByteSink, p: Plan, id: u64, source: u64, pos: u64) {
+    part(mut out, p, id, source, 0)
+    part(mut out, p, id, source, 1)
     get(mut out, pos)
     out.push_bytes([0xa7, 0x6a])
 }
 
+priv fn array_get_op(m: compiler.BirModule, p: Plan, id: u64, elem: u32) -> u8 {
+    if (p.heaps.has_byte && id == p.heaps.byte_arr) || (p.heaps.has_i16 && id == p.heaps.i16_arr) {
+        match m.types[base_type(m, elem)] {
+            .Scalar { scalar: .I8 } | .Scalar { scalar: .I16 } => 12 // array.get_s
+            _ => 13 // array.get_u
+        }
+    } else { 11 } // array.get
+}
+
 priv fn read_element(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, ty: u32, source: u64, pos: u64, elem: u32) fails { compiler.BodyGap } {
     let id = array_id(m, p, ty)?
-    read_at(mut out, id, source, pos, id == p.shapes.len() + 2)
+    let op = array_get_op(m, p, id, elem)
+    read_at_op(mut out, p, id, source, pos, op)
     match m.types[base_type(m, elem)] {
         .Struct | .Enum | .Tuple => cast_ref(mut out, record_index(m, p, elem)?)
         _ => ()
     }
 }
 
-priv fn read_at(mut out: binfmt.ByteSink, id: u64, source: u64, pos: u64, byte: bool) {
-    // Check the original i64 before wrapping to an array index.
+priv fn read_at_op(mut out: binfmt.ByteSink, p: Plan, id: u64, source: u64, pos: u64, op: u8) {
     get(mut out, pos)
     get(mut out, source)
-    length(mut out, id)
+    length(mut out, p, id)
     out.push_u8(0x5a)
     guard(mut out)
-    address(mut out, id, source, pos)
-    gc(mut out, if byte { 13 } else { 11 }, id)
+    address(mut out, p, id, source, pos)
+    gc(mut out, op, id)
+}
+
+priv fn read_at(mut out: binfmt.ByteSink, p: Plan, id: u64, source: u64, pos: u64, byte: bool) {
+    read_at_op(mut out, p, id, source, pos, if byte { 13 } else { 11 })
 }
 
 // String equality compares exactly the bytes in the two views. Both may
 // have nonzero offsets, and equal strings need not share a backing array.
-priv fn equal_text(mut out: binfmt.ByteSink, id: u64, left: u64, right: u64, pos: u64, dst: u64) {
-    part(mut out, id, left, 2)
-    part(mut out, id, right, 2)
+priv fn equal_text(mut out: binfmt.ByteSink, p: Plan, id: u64, left: u64, right: u64, pos: u64, dst: u64) {
+    part(mut out, p, id, left, 2)
+    part(mut out, p, id, right, 2)
     out.push_u8(0x46)
     set(mut out, dst)
     get(mut out, dst)
@@ -69,11 +143,11 @@ priv fn equal_text(mut out: binfmt.ByteSink, id: u64, left: u64, right: u64, pos
     set(mut out, pos)
     out.push_bytes([3, 0x40])
     get(mut out, pos)
-    part(mut out, id, left, 2)
+    part(mut out, p, id, left, 2)
     out.push_bytes([0x4f, 0x0d, 1])
     for source in [left, right] {
-        part(mut out, id, source, 0)
-        part(mut out, id, source, 1)
+        part(mut out, p, id, source, 0)
+        part(mut out, p, id, source, 1)
         get(mut out, pos)
         out.push_u8(0x6a)
         gc(mut out, 13, id)
@@ -87,12 +161,12 @@ priv fn equal_text(mut out: binfmt.ByteSink, id: u64, left: u64, right: u64, pos
     out.push_bytes([0x0d, 0, 0x0b, 0x0b])
 }
 
-priv fn check_boundary(mut out: binfmt.ByteSink, id: u64, source: u64, pos: u64) {
+priv fn check_boundary(mut out: binfmt.ByteSink, p: Plan, id: u64, source: u64, pos: u64) {
     get(mut out, pos)
     get(mut out, source)
-    length(mut out, id)
+    length(mut out, p, id)
     out.push_bytes([0x54, 0x04, 0x40])
-    address(mut out, id, source, pos)
+    address(mut out, p, id, source, pos)
     gc(mut out, 13, id)
     constant(mut out, 192, false)
     out.push_u8(0x71)
@@ -102,38 +176,54 @@ priv fn check_boundary(mut out: binfmt.ByteSink, id: u64, source: u64, pos: u64)
     out.push_u8(0x0b)
 }
 
-priv fn subrange(mut out: binfmt.ByteSink, id: u64, source: u64, start: u64, end: u64, text: bool) {
+priv fn subrange_mode(mut out: binfmt.ByteSink, p: Plan, id: u64, source: u64, start: u64, end: u64, text: bool, writable: Option<bool>) {
     get(mut out, start)
     get(mut out, end)
     out.push_u8(0x56)
     get(mut out, end)
     get(mut out, source)
-    length(mut out, id)
+    length(mut out, p, id)
     out.push_bytes([0x56, 0x72])
     guard(mut out)
     if text {
-        check_boundary(mut out, id, source, start)
-        check_boundary(mut out, id, source, end)
+        check_boundary(mut out, p, id, source, start)
+        check_boundary(mut out, p, id, source, end)
     }
-    address(mut out, id, source, start)
+    if p.heaps.has_byte && id == p.heaps.byte_arr && !text && writable is .None {
+        // Preserve mutability dynamically for `SliceSub` on `[u8]`.
+        get(mut out, source)
+        ref_test(mut out, heap_byte_rw(p))
+        out.push_bytes([0x04, 0x6d])
+        address(mut out, p, id, source, start)
+        get(mut out, end); get(mut out, start); out.push_bytes([0x7d, 0xa7])
+        gc(mut out, 0, heap_byte_rw(p))
+        out.push_u8(0x05)
+        address(mut out, p, id, source, start)
+        get(mut out, end); get(mut out, start); out.push_bytes([0x7d, 0xa7])
+        gc(mut out, 0, heap_byte_ro(p))
+        out.push_u8(0x0b)
+        return
+    }
+    address(mut out, p, id, source, start)
     get(mut out, end)
     get(mut out, start)
     out.push_bytes([0x7d, 0xa7])
-    gc(mut out, 0, id + 1)
+    let is_rw = if text { false } else { writable ?? true }
+    gc(mut out, 0, desc_new_type(p, id, is_rw))
 }
 
-priv fn copy_data(mut out: binfmt.ByteSink, id: u64, source: u64) {
-    for i in 0..3 { part(mut out, id, source, i) }
+priv fn copy_data(mut out: binfmt.ByteSink, p: Plan, id: u64, source: u64) {
+    for i in 0..3 { part(mut out, p, id, source, i) }
     gc(mut out, 17, id)
     index(mut out, id)
 }
 
 // Both concatenation and conversion from a borrowed byte slice produce
-// owned strings. Later writes to the source must leave the result intact.
-priv fn copy_sequence(mut out: binfmt.ByteSink, id: u64, left: u64, right: Option<u64>, data: u64) {
-    part(mut out, id, left, 2)
+// owned strings (`$RoBytes`). Copying a `buf<u8>` produces `$RwBytes`.
+priv fn copy_sequence_mut(mut out: binfmt.ByteSink, p: Plan, id: u64, left: u64, right: Option<u64>, data: u64, writable: bool) {
+    part(mut out, p, id, left, 2)
     if right is .Some(next) {
-        part(mut out, id, next, 2)
+        part(mut out, p, id, next, 2)
         out.push_u8(0x6a)
     }
     gc(mut out, 7, id)
@@ -141,12 +231,12 @@ priv fn copy_sequence(mut out: binfmt.ByteSink, id: u64, left: u64, right: Optio
     get(mut out, data)
     cast_ref(mut out, id)
     constant(mut out, 0, false)
-    copy_data(mut out, id, left)
+    copy_data(mut out, p, id, left)
     if right is .Some(next) {
         get(mut out, data)
         cast_ref(mut out, id)
-        part(mut out, id, left, 2)
-        copy_data(mut out, id, next)
+        part(mut out, p, id, left, 2)
+        copy_data(mut out, p, id, next)
     }
     get(mut out, data)
     cast_ref(mut out, id)
@@ -154,16 +244,16 @@ priv fn copy_sequence(mut out: binfmt.ByteSink, id: u64, left: u64, right: Optio
     get(mut out, data)
     cast_ref(mut out, id)
     out.push_bytes([0xfb, 15])
-    gc(mut out, 0, id + 1)
+    gc(mut out, 0, desc_new_type(p, id, writable))
 }
 
-priv fn append_item(mut out: binfmt.ByteSink, id: u64, src: u64, elem: u64) {
-    // Only the owner can grow. Its offset is always zero.
-    part(mut out, id, src, 0)
+priv fn append_item(mut out: binfmt.ByteSink, p: Plan, id: u64, src: u64, elem: u64) {
+    let rw_desc = desc_rw_type(p, id)
+    part(mut out, p, id, src, 0)
     out.push_bytes([0xfb, 15])
-    part(mut out, id, src, 2)
+    part(mut out, p, id, src, 2)
     out.push_bytes([0x46, 4, 0x40])
-    part(mut out, id, src, 2)
+    part(mut out, p, id, src, 2)
     constant(mut out, 2, false)
     out.push_u8(0x6c)
     constant(mut out, 1, false)
@@ -173,113 +263,189 @@ priv fn append_item(mut out: binfmt.ByteSink, id: u64, src: u64, elem: u64) {
     get(mut out, src + 1)
     cast_ref(mut out, id)
     constant(mut out, 0, false)
-    copy_data(mut out, id, src)
+    copy_data(mut out, p, id, src)
     get(mut out, src)
-    cast_ref(mut out, id + 1)
+    cast_ref(mut out, rw_desc)
     get(mut out, src + 1)
     cast_ref(mut out, id)
-    gc(mut out, 5, id + 1)
-    index(mut out, 0)
+    field_set(mut out, rw_desc, 0)
     out.push_u8(0x0b)
-    part(mut out, id, src, 0)
-    part(mut out, id, src, 2)
+    part(mut out, p, id, src, 0)
+    part(mut out, p, id, src, 2)
     get(mut out, elem)
     gc(mut out, 14, id)
     get(mut out, src)
-    cast_ref(mut out, id + 1)
-    part(mut out, id, src, 2)
+    cast_ref(mut out, rw_desc)
+    part(mut out, p, id, src, 2)
     constant(mut out, 1, false)
     out.push_u8(0x6a)
-    gc(mut out, 5, id + 1)
-    index(mut out, 2)
+    field_set(mut out, rw_desc, 2)
 }
 
-priv fn sequence(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, op: compiler.BirOp) fails { compiler.BodyGap } {
-    let words = p.shapes.len()
-    let text = words + 2
+priv fn fill_copied_array(mut out: binfmt.ByteSink, p: Plan, id: u64, len: u64, elem_reg: u64, elem_ty: u32, tmp: u64) {
+    // Allocate default array of constant length `len`, loop copying `elem_reg` into each slot.
+    let idx_l = tmp + 2
+    constant(mut out, len, false)
+    gc(mut out, 7, id)
+    set(mut out, tmp)
+    constant(mut out, 0, false)
+    set(mut out, idx_l)
+    out.push_bytes([2, 0x40, 3, 0x40])
+    get(mut out, idx_l)
+    constant(mut out, len, false)
+    out.push_bytes([0x4f, 0x0d, 1])
+    get(mut out, tmp)
+    cast_ref(mut out, id)
+    get(mut out, idx_l)
+    get(mut out, elem_reg)
+    copy_call(mut out, p, elem_ty)
+    gc(mut out, 14, id)
+    get(mut out, idx_l)
+    out.push_bytes([0x41, 1, 0x6a])
+    set(mut out, idx_l)
+    out.push_bytes([0x0c, 0, 0x0b, 0x0b])
+    get(mut out, tmp)
+    cast_ref(mut out, id)
+    fixed_sequence_mut(mut out, p, id, len, true)
+}
+
+priv fn load_buf_read(mut out: binfmt.ByteSink, m: compiler.BirModule, mut p: Plan, f: compiler.BirFunction, source: compiler.BirBufRead) -> u32 fails { compiler.BodyGap } {
+    match source {
+        .Place { place } => {
+            load(mut out, m, p, f, place)?
+            compiler.place_ty(f, place)
+        }
+        .Const { def, fields } => {
+            // Find the constant definition type and project fields.
+            let c_ty: u32 = for c in m.consts { if c.def == def { break c.ty } } else {
+                fail compiler.BodyGap { reason: "missing BufRead.Const definition" }
+            }
+            baked_value(mut out, m, mut p, def, c_ty)?
+            let cur_ty = c_ty
+            for fi in fields {
+                let id = record_index(m, p, cur_ty)?
+                field(mut out, id, fi)
+                cur_ty = p.shapes.values_view()[id].fields[fi]
+            }
+            cur_ty
+        }
+    }
+}
+
+priv fn sequence(mut out: binfmt.ByteSink, m: compiler.BirModule, mut p: Plan, f: compiler.BirFunction, op: compiler.BirOp) fails { compiler.BodyGap } {
+    let text = p.heaps.byte_arr
     let tmp = scratch(p)
     let dest = match op {
         .StrConst { dst, value } => {
-            if value.len() > 10000 { fail compiler.BodyGap { reason: "string literal exceeds array.new_fixed limit" } }
-            for i in 0..value.len() { constant(mut out, value.byte(i).to_u64(), false) }
-            gc(mut out, 8, text)
-            index(mut out, value.len())
-            fixed_sequence(mut out, text, value.len())
+            emit_str_bytes(mut out, mut p, value)
             dst
         }
         .StrEq { dst, lhs, rhs } => {
-            equal_text(mut out, text, reg(p, lhs), reg(p, rhs), tmp + 2, reg(p, dst))
+            equal_text(mut out, p, text, reg(p, lhs), reg(p, rhs), tmp + 2, reg(p, dst))
             return
         }
         .StrPush { place, src } => {
             load(mut out, m, p, f, place)?
             set(mut out, tmp)
-            copy_sequence(mut out, text, tmp, .Some(reg(p, src)), tmp + 1)
+            copy_sequence_mut(mut out, p, text, tmp, .Some(reg(p, src)), tmp + 1, false)
             store(mut out, m, p, f, place)?
             return
         }
         .BufIntoStr { dst, src, len, .. } => {
             get(mut out, reg(p, len))
             get(mut out, reg(p, src))
-            length(mut out, text)
+            length(mut out, p, text)
             out.push_u8(0x56)
             guard(mut out)
-            part(mut out, text, reg(p, src), 0)
-            part(mut out, text, reg(p, src), 1)
+            part(mut out, p, text, reg(p, src), 0)
+            part(mut out, p, text, reg(p, src), 1)
             size32(mut out, reg(p, len))
-            gc(mut out, 0, text + 1)
+            gc(mut out, 0, heap_byte_ro(p))
             dst
         }
-        .StrConcat { dst, lhs, rhs } => { copy_sequence(mut out, text, reg(p, lhs), .Some(reg(p, rhs)), tmp); dst }
-        .StrSlice { dst, src, start, end, .. } => { subrange(mut out, text, reg(p, src), reg(p, start), reg(p, end), true); dst }
-        .StrLen { dst, src } => { get(mut out, reg(p, src)); length(mut out, text); dst }
-        .StrByte { dst, src, index: pos, .. } => { read_at(mut out, text, reg(p, src), reg(p, pos), true); dst }
-        .StrFromChar { dst, src } => { encode_char(mut out, text, reg(p, src), tmp + 2); dst }
-        .StrFromUtf8Unchecked { dst, src } => { copy_sequence(mut out, text, reg(p, src), .None, tmp); dst }
+        .StrConcat { dst, lhs, rhs } => { copy_sequence_mut(mut out, p, text, reg(p, lhs), .Some(reg(p, rhs)), tmp, false); dst }
+        .StrSlice { dst, src, start, end, .. } => { subrange_mode(mut out, p, text, reg(p, src), reg(p, start), reg(p, end), true, .Some(false)); dst }
+        .StrLen { dst, src } => { get(mut out, reg(p, src)); length(mut out, p, text); dst }
+        .StrByte { dst, src, index: pos, .. } => { read_at(mut out, p, text, reg(p, src), reg(p, pos), true); dst }
+        .StrFromChar { dst, src } => { encode_char(mut out, p, text, reg(p, src), tmp + 2); dst }
+        .StrFromUtf8Unchecked { dst, src } => { copy_sequence_mut(mut out, p, text, reg(p, src), .None, tmp, false); dst }
+        .BufStrView { dst, place, from, to, .. } => {
+            load(mut out, m, p, f, place)?
+            set(mut out, tmp)
+            subrange_mode(mut out, p, text, tmp, reg(p, from), reg(p, to), true, .Some(false))
+            dst
+        }
         .BufNew { dst, elem_ty } => {
             let id = element_array(m, p, elem_ty)?
             constant(mut out, 0, false)
             gc(mut out, 7, id)
-            fixed_sequence(mut out, id, 0)
+            fixed_sequence_mut(mut out, p, id, 0, true)
             dst
         }
         .BufFilled { dst, count, elem_ty, elem } => {
-            if owns_buffer(m, elem_ty)? { fail compiler.BodyGap { reason: "repeated mutable element" } }
             let id = element_array(m, p, elem_ty)?
             check_size(mut out, reg(p, count))
-            get(mut out, reg(p, elem))
-            size32(mut out, reg(p, count))
-            gc(mut out, 6, id)
-            constant(mut out, 0, false)
-            size32(mut out, reg(p, count))
-            gc(mut out, 0, id + 1)
+            if p.copies.contains(elem_ty) {
+                let len_r = reg(p, count)
+                size32(mut out, len_r)
+                gc(mut out, 7, id)
+                set(mut out, tmp)
+                constant(mut out, 0, false)
+                set(mut out, tmp + 2)
+                out.push_bytes([2, 0x40, 3, 0x40])
+                get(mut out, tmp + 2)
+                size32(mut out, len_r)
+                out.push_bytes([0x4f, 0x0d, 1])
+                get(mut out, tmp)
+                cast_ref(mut out, id)
+                get(mut out, tmp + 2)
+                get(mut out, reg(p, elem))
+                copy_call(mut out, p, elem_ty)
+                gc(mut out, 14, id)
+                get(mut out, tmp + 2)
+                out.push_bytes([0x41, 1, 0x6a])
+                set(mut out, tmp + 2)
+                out.push_bytes([0x0c, 0, 0x0b, 0x0b])
+                get(mut out, tmp)
+                cast_ref(mut out, id)
+                constant(mut out, 0, false)
+                size32(mut out, len_r)
+                gc(mut out, 0, desc_new_type(p, id, true))
+            } else {
+                get(mut out, reg(p, elem))
+                size32(mut out, reg(p, count))
+                gc(mut out, 6, id)
+                constant(mut out, 0, false)
+                size32(mut out, reg(p, count))
+                gc(mut out, 0, desc_new_type(p, id, true))
+            }
             dst
         }
         .BufPop { dst, place, .. } => {
-            let id = array_id(m, p, compiler.place_ty(f, place))?
+            let pty = compiler.place_ty(f, place)
+            let id = array_id(m, p, pty)?
+            let rw_desc = desc_rw_type(p, id)
             load(mut out, m, p, f, place)?
             set(mut out, tmp)
-            part(mut out, id, tmp, 2)
+            part(mut out, p, id, tmp, 2)
             out.push_u8(0x45)
             guard(mut out)
             get(mut out, tmp)
-            cast_ref(mut out, id + 1)
-            part(mut out, id, tmp, 2)
+            cast_ref(mut out, rw_desc)
+            part(mut out, p, id, tmp, 2)
             out.push_bytes([0x41, 1, 0x6b])
-            gc(mut out, 5, id + 1)
-            index(mut out, 2)
-            part(mut out, id, tmp, 0)
-            part(mut out, id, tmp, 2)
-            gc(mut out, if id == text { 13 } else { 11 }, id)
-            // Do not keep removed elements alive through spare capacity.
-            if id == words + 4 {
-                part(mut out, id, tmp, 0)
-                part(mut out, id, tmp, 2)
+            field_set(mut out, rw_desc, 2)
+            part(mut out, p, id, tmp, 0)
+            part(mut out, p, id, tmp, 2)
+            let ty = f.reg_types[dst.to_u64()]
+            gc(mut out, array_get_op(m, p, id, ty), id)
+            if p.heaps.has_ref && id == p.heaps.ref_arr {
+                part(mut out, p, id, tmp, 0)
+                part(mut out, p, id, tmp, 2)
                 out.push_bytes([0xd0, 0x6d])
                 gc(mut out, 14, id)
             }
-            let ty = f.reg_types[dst.to_u64()]
-            if m.types[ty.to_u64()] is .Struct || m.types[ty.to_u64()] is .Enum || m.types[ty.to_u64()] is .Tuple {
+            if m.types[base_type(m, ty)] is .Struct || m.types[base_type(m, ty)] is .Enum || m.types[base_type(m, ty)] is .Tuple {
                 cast_ref(mut out, record_index(m, p, ty)?)
             }
             dst
@@ -287,44 +453,123 @@ priv fn sequence(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: co
         .BufPush { place, elem } => {
             load(mut out, m, p, f, place)?
             set(mut out, tmp)
-            append_item(mut out, array_id(m, p, compiler.place_ty(f, place))?, tmp, reg(p, elem))
+            append_item(mut out, p, array_id(m, p, compiler.place_ty(f, place))?, tmp, reg(p, elem))
             return
         }
-        .BufLen { dst, source: .Place { place } } | .SliceLen { dst, place } => {
-            load(mut out, m, p, f, place)?
-            length(mut out, array_id(m, p, compiler.place_ty(f, place))?)
-            dst
-        }
-        .BufSlice { dst, place, start, end, .. } => {
+        .BufPushWithinCap { dst, enum_hash, place, elem } => {
+            let pty = compiler.place_ty(f, place)
+            let id = array_id(m, p, pty)?
+            let rw_desc = desc_rw_type(p, id)
+            let res_shape_id = shape_index(p, enum_hash)?
+            let res_shape = p.shapes.values_view()[res_shape_id]
             load(mut out, m, p, f, place)?
             set(mut out, tmp)
-            subrange(mut out, array_id(m, p, compiler.place_ty(f, place))?, tmp, reg(p, start), reg(p, end), false)
+            // If len < array.len(data): write elem, inc len, return Ok(()), else return Err(elem).
+            part(mut out, p, id, tmp, 2)
+            part(mut out, p, id, tmp, 0)
+            out.push_bytes([0xfb, 15, 0x49, 0x04, 0x63])
+            binfmt.push_sleb128(mut out, res_shape_id.to_i64())
+            // Then: fits within capacity
+            part(mut out, p, id, tmp, 0)
+            part(mut out, p, id, tmp, 2)
+            get(mut out, reg(p, elem))
+            gc(mut out, 14, id)
+            get(mut out, tmp)
+            cast_ref(mut out, rw_desc)
+            part(mut out, p, id, tmp, 2)
+            out.push_bytes([0x41, 1, 0x6a])
+            field_set(mut out, rw_desc, 2)
+            // Build Result.Ok (variant 0)
+            constant(mut out, 0, false)
+            for k in 0..res_shape.fields.len() { default_value(mut out, m, p, res_shape.fields[k])? }
+            gc(mut out, 0, res_shape_id)
+            out.push_u8(0x05)
+            // Else: full -> build Result.Err(elem) (variant 1)
+            let err_start = variant_offset(p, enum_hash, 1)? - 1
+            constant(mut out, 1, false)
+            for k in 0..res_shape.fields.len() {
+                if k == err_start { get(mut out, reg(p, elem)) }
+                else { default_value(mut out, m, p, res_shape.fields[k])? }
+            }
+            gc(mut out, 0, res_shape_id)
+            out.push_u8(0x0b)
+            dst
+        }
+        .BufDropFrom { place, start } => {
+            // Clear any remaining GC reference slots so dead elements aren't retained.
+            let pty = compiler.place_ty(f, place)
+            let id = array_id(m, p, pty)?
+            if p.heaps.has_ref && id == p.heaps.ref_arr {
+                load(mut out, m, p, f, place)?
+                set(mut out, tmp)
+                size32(mut out, reg(p, start))
+                set(mut out, tmp + 2)
+                out.push_bytes([2, 0x40, 3, 0x40])
+                get(mut out, tmp + 2)
+                part(mut out, p, id, tmp, 2)
+                out.push_bytes([0x4f, 0x0d, 1])
+                part(mut out, p, id, tmp, 0)
+                get(mut out, tmp + 2)
+                out.push_bytes([0xd0, 0x6d])
+                gc(mut out, 14, id)
+                get(mut out, tmp + 2)
+                out.push_bytes([0x41, 1, 0x6a])
+                set(mut out, tmp + 2)
+                out.push_bytes([0x0c, 0, 0x0b, 0x0b])
+            }
+            return
+        }
+        .BufLen { dst, source } => {
+            let sty = load_buf_read(mut out, m, mut p, f, source)?
+            length(mut out, p, array_id(m, p, sty)?)
+            dst
+        }
+        .SliceLen { dst, place } => {
+            load(mut out, m, p, f, place)?
+            length(mut out, p, array_id(m, p, compiler.place_ty(f, place))?)
+            dst
+        }
+        .BufSlice { dst, place, start, end, writable, .. } => {
+            load(mut out, m, p, f, place)?
+            set(mut out, tmp)
+            subrange_mode(mut out, p, array_id(m, p, compiler.place_ty(f, place))?, tmp, reg(p, start), reg(p, end), false, .Some(writable))
             dst
         }
         .SliceSub { dst, src, start, end, .. } => {
-            subrange(mut out, array_id(m, p, f.reg_types[src.to_u64()])?, reg(p, src), reg(p, start), reg(p, end), false)
+            subrange_mode(mut out, p, array_id(m, p, f.reg_types[src.to_u64()])?, reg(p, src), reg(p, start), reg(p, end), false, .None)
             dst
         }
-        .BufGet { dst, source: .Place { place }, index: pos, take: false, .. } => {
-            load(mut out, m, p, f, place)?
+        .BufGet { dst, source, index: pos, take, .. } => {
+            let sty = load_buf_read(mut out, m, mut p, f, source)?
             set(mut out, tmp)
-            read_element(mut out, m, p, compiler.place_ty(f, place), tmp, reg(p, pos), f.reg_types[dst.to_u64()])?
+            let elem_ty = f.reg_types[dst.to_u64()]
+            read_element(mut out, m, p, sty, tmp, reg(p, pos), elem_ty)?
+            if take {
+                let id = array_id(m, p, sty)?
+                if p.heaps.has_ref && id == p.heaps.ref_arr {
+                    set(mut out, reg(p, dst))
+                    address(mut out, p, id, tmp, reg(p, pos))
+                    out.push_bytes([0xd0, 0x6d])
+                    gc(mut out, 14, id)
+                    return
+                }
+            }
             dst
         }
         .LoadLe { dst, is_u64, src, index: pos, .. } => {
-            load_le(mut out, text, reg(p, src), reg(p, pos), is_u64)
+            load_le(mut out, p, text, reg(p, src), reg(p, pos), is_u64)
             dst
         }
         .StoreLe { place, width, value, index: pos, .. } => {
             load(mut out, m, p, f, place)?
             set(mut out, tmp)
-            store_le(mut out, text, tmp, reg(p, pos), reg(p, value), width)
+            store_le(mut out, p, text, tmp, reg(p, pos), reg(p, value), width)
             return
         }
-        .BufSet { place, index: pos, elem, taken: false, .. } => {
+        .BufSet { place, index: pos, elem, .. } => {
             load(mut out, m, p, f, place)?
             set(mut out, tmp)
-            write_at(mut out, array_id(m, p, compiler.place_ty(f, place))?, tmp, reg(p, pos), reg(p, elem))
+            write_at(mut out, p, array_id(m, p, compiler.place_ty(f, place))?, tmp, reg(p, pos), reg(p, elem))
             return
         }
         .BufGrowU8 { place, new_cap, .. } | .BufTruncate { place, len: new_cap } => {
@@ -332,15 +577,21 @@ priv fn sequence(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: co
             set(mut out, tmp)
             let id = array_id(m, p, compiler.place_ty(f, place))?
             if op is .BufGrowU8 { used: live, .. } {
-                grow_buffer(mut out, id, tmp, reg(p, live), reg(p, new_cap))
-            } else { resize(mut out, id, tmp, reg(p, new_cap), false) }
+                grow_buffer(mut out, p, id, tmp, reg(p, live), reg(p, new_cap))
+            } else { resize(mut out, p, id, tmp, reg(p, new_cap), false) }
             return
         }
         .BufCopyBytes { place, at, src, from, count, .. } => {
             load(mut out, m, p, f, place)?
             set(mut out, tmp)
             let source = if src is .Some(r) { reg(p, r) } else { tmp }
-            copy_span(mut out, array_id(m, p, compiler.place_ty(f, place))?, tmp, reg(p, at), source, reg(p, from), reg(p, count))
+            copy_span(mut out, p, array_id(m, p, compiler.place_ty(f, place))?, tmp, reg(p, at), source, reg(p, from), reg(p, count))
+            return
+        }
+        .VolatileZero { place } => {
+            load(mut out, m, p, f, place)?
+            set(mut out, tmp)
+            volatile_zero(mut out, p, tmp)
             return
         }
         _ => fail compiler.BodyGap { reason: compiler.bir_op_name(op) }
@@ -349,7 +600,7 @@ priv fn sequence(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: co
 }
 
 // Match std.rt.str_char, including replacement of surrogate code points.
-priv fn encode_char(mut out: binfmt.ByteSink, id: u64, src: u64, tmp: u64) {
+priv fn encode_char(mut out: binfmt.ByteSink, p: Plan, id: u64, src: u64, tmp: u64) {
     constant(mut out, 0xfffd, false)
     get(mut out, src)
     get(mut out, src)
@@ -379,7 +630,7 @@ priv fn encode_char(mut out: binfmt.ByteSink, id: u64, src: u64, tmp: u64) {
         }
         gc(mut out, 8, id)
         index(mut out, i + 1)
-        fixed_sequence(mut out, id, i + 1)
+        fixed_sequence_mut(mut out, p, id, i + 1, false)
         if i < 3 { out.push_u8(5) }
     }
     out.push_bytes([0x0b, 0x0b, 0x0b])

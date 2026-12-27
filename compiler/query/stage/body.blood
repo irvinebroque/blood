@@ -493,7 +493,7 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
                 let value_loans = body_demand_value_call_loans(mut ctx, id, header_env, own_row, derived_primaries, [], [], mut package_cache, mut waiting)?
                 let target_os_mask: u8 = 255u8
                 if value_loans.owners.len() != 0 {
-                    try { target_os_mask = body_target_os_mask(mut ctx, header_env)? } catch {
+                    try { target_os_mask = body_target_os_mask(mut ctx, header_env, false)? } catch {
                         fault => record_need(mut ctx, mut waiting, fault)?
                     }
                 }
@@ -798,7 +798,8 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
     let package_cache = Map.new<str, PackageGrant>()
     let value_loans = body_demand_value_call_loans(mut ctx, id, env, own_row, derived_primaries, called.view_of(), slot_lineages.view_of(), mut package_cache, mut waiting)?
     let target_os_mask: u8 = 255u8
-    try { target_os_mask = body_target_os_mask(mut ctx, env)? } catch {
+    let is_export: bool = cfg.header.export_name is Option.Some
+    try { target_os_mask = body_target_os_mask(mut ctx, env, is_export)? } catch {
         fault => record_need(mut ctx, mut waiting, fault)?
     }
     if waiting is .Some(fault) { fail fault }

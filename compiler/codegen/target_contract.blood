@@ -20,6 +20,7 @@ pub enum TargetId {
     Aarch64Windows,
     Wasm32Unknown,
     Wasm32Wasi,
+    WasmGc,
     Aarch64Ios,
     Aarch64IosSimulator,
     Aarch64MacCatalyst,
@@ -75,6 +76,7 @@ pub enum TargetRuntime {
     Windows { crt: WindowsCrt },
     WasiP1,
     Freestanding,
+    WasmGc,
 }
 
 /// How IEEE-754 binary16 conversion helpers (`__truncsfhf2`, `__extendhfsf2`, `__truncdfhf2`,
@@ -150,8 +152,8 @@ priv fn windows_spec(id: TargetId, target: LlvmTarget) -> TargetSpec {
     }
 }
 
-/// Declarative table of all 20 supported target specifications, projected from `TARGET_PROFILES`.
-pub const TARGET_SPECS: [TargetSpec; 20] = [
+/// Declarative table of all 21 supported target specifications, projected from `TARGET_PROFILES`.
+pub const TARGET_SPECS: [TargetSpec; 21] = [
     posix_spec(TargetId.Aarch64MacOs, LlvmTarget.Aarch64MacOs, PosixLibc.Darwin, TlsDialect.Default),
     posix_spec(TargetId.X86_64MacOs, LlvmTarget.X86_64MacOs, PosixLibc.Darwin, TlsDialect.Default),
     posix_spec(TargetId.X86_64LinuxGnu, LlvmTarget.X86_64Linux, PosixLibc.Gnu, TlsDialect.Default),
@@ -162,6 +164,7 @@ pub const TARGET_SPECS: [TargetSpec; 20] = [
     windows_spec(TargetId.Aarch64Windows, LlvmTarget.Aarch64Windows),
     TargetSpec { id: TargetId.Wasm32Unknown, layout: target_profile(LlvmTarget.Wasm32Unknown), runtime: TargetRuntime.Freestanding, fp16: Fp16Mode.FreestandingI32 },
     TargetSpec { id: TargetId.Wasm32Wasi, layout: target_profile(LlvmTarget.Wasm32Wasi), runtime: TargetRuntime.WasiP1, fp16: Fp16Mode.FreestandingI32 },
+    TargetSpec { id: TargetId.WasmGc, layout: target_profile(LlvmTarget.Wasm32Unknown), runtime: TargetRuntime.WasmGc, fp16: Fp16Mode.FreestandingI32 },
     posix_spec(TargetId.Aarch64Ios, LlvmTarget.Aarch64Ios, PosixLibc.Darwin, TlsDialect.Default),
     posix_spec(TargetId.Aarch64IosSimulator, LlvmTarget.Aarch64IosSimulator, PosixLibc.Darwin, TlsDialect.Default),
     posix_spec(TargetId.Aarch64MacCatalyst, LlvmTarget.Aarch64MacCatalyst, PosixLibc.Darwin, TlsDialect.Default),
@@ -187,16 +190,17 @@ priv fn target_id_index(id: TargetId) -> u64 {
         TargetId.Aarch64Windows => 7u64,
         TargetId.Wasm32Unknown => 8u64,
         TargetId.Wasm32Wasi => 9u64,
-        TargetId.Aarch64Ios => 10u64,
-        TargetId.Aarch64IosSimulator => 11u64,
-        TargetId.Aarch64MacCatalyst => 12u64,
-        TargetId.Aarch64Tvos => 13u64,
-        TargetId.Aarch64TvosSimulator => 14u64,
-        TargetId.Aarch64Xros => 15u64,
-        TargetId.Aarch64XrosSimulator => 16u64,
-        TargetId.Aarch64Watchos => 17u64,
-        TargetId.Aarch64WatchosSimulator => 18u64,
-        TargetId.Aarch64Android => 19u64,
+        TargetId.WasmGc => 10u64,
+        TargetId.Aarch64Ios => 11u64,
+        TargetId.Aarch64IosSimulator => 12u64,
+        TargetId.Aarch64MacCatalyst => 13u64,
+        TargetId.Aarch64Tvos => 14u64,
+        TargetId.Aarch64TvosSimulator => 15u64,
+        TargetId.Aarch64Xros => 16u64,
+        TargetId.Aarch64XrosSimulator => 17u64,
+        TargetId.Aarch64Watchos => 18u64,
+        TargetId.Aarch64WatchosSimulator => 19u64,
+        TargetId.Aarch64Android => 20u64,
     }
 }
 
@@ -221,6 +225,7 @@ pub fn compiler.target_id_from_parsed(pt: ParsedTarget) -> Option<TargetId> {
         (LlvmTarget.Aarch64Windows, ParsedEnv.Msvc) => .Some(TargetId.Aarch64Windows),
         (LlvmTarget.Wasm32Unknown, ParsedEnv.Wasm) => .Some(TargetId.Wasm32Unknown),
         (LlvmTarget.Wasm32Wasi, ParsedEnv.Wasm) => .Some(TargetId.Wasm32Wasi),
+        (LlvmTarget.Wasm32Unknown, ParsedEnv.WasmGc) => .Some(TargetId.WasmGc),
         (LlvmTarget.Aarch64Ios, ParsedEnv.Darwin) => .Some(TargetId.Aarch64Ios),
         (LlvmTarget.Aarch64IosSimulator, ParsedEnv.Darwin) => .Some(TargetId.Aarch64IosSimulator),
         (LlvmTarget.Aarch64MacCatalyst, ParsedEnv.Darwin) => .Some(TargetId.Aarch64MacCatalyst),
@@ -277,7 +282,7 @@ pub fn compiler.stderr_sink(rt: TargetRuntime) -> StderrSink {
         TargetRuntime.Posix { .. } => StderrSink.PosixWrite,
         TargetRuntime.Windows { .. } => StderrSink.WinWriteFile,
         TargetRuntime.WasiP1 => StderrSink.WasiFdWrite,
-        TargetRuntime.Freestanding => StderrSink.Noop,
+        TargetRuntime.Freestanding | TargetRuntime.WasmGc => StderrSink.Noop,
     }
 }
 
@@ -288,7 +293,7 @@ pub fn compiler.errno_provider(rt: TargetRuntime) -> ErrnoProvider {
         TargetRuntime.Posix { libc, .. } => ErrnoProvider.Host(libc.errno()),
         TargetRuntime.Windows { crt: WindowsCrt.Msvc } => ErrnoProvider.Host(ErrnoKind.MsvcErrno),
         TargetRuntime.WasiP1 => ErrnoProvider.WasiWeakLocation,
-        TargetRuntime.Freestanding => ErrnoProvider.FreestandingStub,
+        TargetRuntime.Freestanding | TargetRuntime.WasmGc => ErrnoProvider.FreestandingStub,
     }
 }
 
@@ -308,6 +313,7 @@ pub fn TargetId.env(id: TargetId) -> ParsedEnv {
         TargetRuntime.Posix { libc: PosixLibc.Bionic, .. } => ParsedEnv.Android,
         TargetRuntime.Windows { crt: WindowsCrt.Msvc } => ParsedEnv.Msvc,
         TargetRuntime.WasiP1 | TargetRuntime.Freestanding => ParsedEnv.Wasm,
+        TargetRuntime.WasmGc => ParsedEnv.WasmGc,
     }
 }
 

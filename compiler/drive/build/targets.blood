@@ -302,7 +302,8 @@ pub fn qv2_build_shape(mut owner: blood.store_v2.Session, decls: Vec<V2Decl>, pr
     let .Build { entry, kind, state_type, emit_ir, .. } = cmd else { return V2BuildShape {} }
     let shape = V2BuildShape { kind }
     if blood.drive_core.link_is_library(kind) {
-        let exact = emit_ir || (cmd is .Build { target: "wasmgc", .. } && qv2_gc_entry(mut owner, decls, entry)?)
+        let is_wasmgc = cmd is .Build { target, .. } && blood.drive_core.target_is_wasmgc(target)
+        let exact = emit_ir || (is_wasmgc && qv2_gc_entry(mut owner, decls, entry)?)
         let scope = qv2_library_exports(mut owner, decls, program, entry, exact, qv2_target_triple(cmd))?
         shape.canonical_name = move scope.canonical_name
         shape.exports = move scope.exports

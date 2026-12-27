@@ -1,0 +1,1188 @@
+namespace blood.wasmgc
+
+// Native WasmGC stackless continuations — zero linear memory, zero JSPI.
+//
+// Continuation state lives entirely in typed WasmGC structs inside one
+// recursive group (`$ContFrame`, `$ContCtx`, `$ContSession`, `$ContFrame_k`):
+// - `$ContFrame`: open supertype `(sub (struct (field (ref null $ContFrame)) (field i32)))`
+// - `$ContCtx`: `(struct (mut i32 mode) (mut (ref null $ContFrame) head) (mut i32 effect) (mut i64 reply_i64) (mut eqref reply_ref))`
+//   mode: 0=RUNNING, 1=PARKING, 2=RESUMING, 3=CANCELLING, 4=INTERRUPTED
+// - `$ContSession`: `(struct (mut i32 live) (i32 export_id) (i32 effect) (mut (ref null $ContFrame) head) (mut i64 res_i64) (mut eqref res_ref))`
+// - Per-site `$ContFrame_k`: `(sub final $ContFrame (struct (ref null $ContFrame) i32 live_0 ...))`
+//
+// Every resumable `@export("name")` exports:
+//   `name_start(params...) -> eqref`
+//   `name_resume(session: eqref, reply_i64: i64, reply_ref: eqref) -> eqref`
+//   `name_cancel(session: eqref) -> i32`
+// Plus 6 module-level runtime helpers (`blood_gc_park`, `blood_gc_session_*`, `blood_gc_cont_live_count`).
+
+priv fn cont_helper_names() -> Vec<str> {
+    [
+        "blood_gc_park",
+        "blood_gc_session_done",
+        "blood_gc_session_effect",
+        "blood_gc_session_result_i64",
+        "blood_gc_session_result_ref",
+        "blood_gc_cont_live_count",
+    ]
+}
+
+priv fn contains_linear(m: compiler.BirModule, ty: u32) -> bool {
+    let pending: Vec<u32> = [ty]
+    let seen = Set.new<u32>()
+    while !pending.is_empty() {
+        let t = pending.pop() ?? break
+        if !seen.insert(t) { continue }
+        match m.types[base_type(m, t)] {
+            .Struct { def } => {
+                for s in m.structs {
+                    if s.def != def { continue }
+                    if s.linear { return true }
+                    for f in s.fields { pending.push(f.ty) }
+                    break
+                }
+            }
+            .Enum { def } => {
+                for e in m.enums {
+                    if e.def != def { continue }
+                    if e.linear { return true }
+                    for v in e.variants {
+                        for f in v.fields { pending.push(f.ty) }
+                    }
+                    break
+                }
+            }
+            .Tuple { items } => for it in items { pending.push(it) }
+            .Array { elem, .. } | .Buf { elem } => pending.push(elem)
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn site_has_interrupt_take(f: compiler.BirFunction, b: u64, inst_idx: u64) -> bool {
+    let block = f.blocks[b]
+    for j in (inst_idx + 1)..block.insts.len() {
+        match block.insts[j].op {
+            .InterruptTake => return true
+            .Call | .CallFn | .CCall => return false
+            _ => ()
+        }
+    }
+    if block.term is .Jump { target } {
+        let tb = f.blocks[target.to_u64()]
+        for j in 0..tb.insts.len() {
+            match tb.insts[j].op {
+                .InterruptTake => return true
+                .Call | .CallFn | .CCall => return false
+                _ => ()
+            }
+        }
+    }
+    false
+}
+
+priv fn suspend_barrier_reason(v: compiler.SuspendBarrierViolation) -> str {
+    match v.kind {
+        .MutexHeld => "cannot suspend while holding a mutex lock"
+        .Arena => "cannot suspend while an arena watermark is active"
+        .SyncCallback => "cannot suspend inside a synchronous callback"
+        .ForeignCallback => "cannot suspend inside a foreign callback"
+    }
+}
+
+priv fn compute_inst_positions(f: compiler.BirFunction) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let at = 0u64
+    for b in 0..f.blocks.len() {
+        let block = f.blocks[b]
+        let pos: Vec<u64> = Vec.filled(block.insts.len(), 0u64)
+        for j in 0..block.insts.len() {
+            if block.insts[j].op is .DropSlot {
+                pos[j] = at
+                continue
+            }
+            at += 1
+            pos[j] = at
+        }
+        at += 2
+        out.push(pos)
+    }
+    out
+}
+
+priv fn add_live_local(loc: u64, base_local: u64, locals: Locals, mut seen: Set<u64>, mut live_locals: Vec<u64>, mut live_types: Vec<u32>, mut live_boxed: Vec<bool>) {
+    if loc < base_local { return }
+    if !seen.insert(loc) { return }
+    let lidx = loc - base_local
+    live_locals.push(loc)
+    live_types.push(locals.types[lidx])
+    live_boxed.push(locals.boxed[lidx])
+}
+
+priv fn plan_continuations(m: compiler.BirModule, rows: Vec<u64>, roots: Set<u32>, entry: Option<str>, mut p: Plan) fails { compiler.BodyGap } {
+    // Fast path: if no reachable import is `@suspend`, keep synchronous modules zero-overhead.
+    let any_suspend_import = for sig in p.imports.values_view() {
+        if sig.may_suspend { break true }
+    } else { false }
+    if !any_suspend_import { return }
+
+    let row_defs = Set.new<u32>()
+    for i in rows { let _ = row_defs.insert(m.functions[i].def) }
+
+    // Run `compiler.suspend_analysis_run` iteratively to refine `CallFn` sync sites
+    // using the closed-world closure target table in `p.shapes`.
+    let compare = text_compare_def(m)
+    let sync_sites = Set.new<compiler.SuspendCallSite>()
+    // Initial pass: treat all CallFn conservatively unless every closure target is non-suspending.
+    // First compute direct/transitive suspending defs without indirect calls to discover which
+    // closure targets can suspend, then re-run with exact `sync_call_sites`.
+    let base_cfg = compiler.SuspendConfig {
+        unknown_extern_suspends: false,
+        unknown_indirect_suspends: false,
+        park_suspends: false,
+    }
+    if compare is .Some(cdef) { let _ = base_cfg.def_no_suspend.insert(cdef) }
+    for hdef in p.hot_ops.keys_view() { let _ = base_cfg.def_no_suspend.insert(hdef) }
+    let pass1 = compiler.suspend_analysis_run(m, base_cfg)
+    let susp_pass1 = Set.new<u32>()
+    for i in rows {
+        if pass1.may_suspend[i] { let _ = susp_pass1.insert(m.functions[i].def) }
+    }
+    for i in rows {
+        let row = m.functions[i]
+        let f = row.function
+        for b in 0..f.blocks.len() {
+            let block = f.blocks[b]
+            for j in 0..block.insts.len() {
+                if block.insts[j].op is .CallFn { callee, .. } {
+                    let cid = callable_id(m, p, f, callee)?
+                    let shape = p.shapes.values_view()[cid]
+                    let any_susp_target = for tdef in shape.targets {
+                        if susp_pass1.contains(tdef) { break true }
+                    } else { false }
+                    if !any_susp_target {
+                        let _ = sync_sites.insert(compiler.SuspendCallSite {
+                            fn_def: row.def,
+                            block_id: block.id,
+                            inst_idx: j.to_u32(),
+                        })
+                    }
+                }
+            }
+        }
+    }
+    let final_cfg = compiler.SuspendConfig {
+        sync_call_sites: sync_sites,
+        unknown_extern_suspends: false,
+        unknown_indirect_suspends: true,
+        park_suspends: false,
+    }
+    if compare is .Some(cdef) { let _ = final_cfg.def_no_suspend.insert(cdef) }
+    for hdef in p.hot_ops.keys_view() { let _ = final_cfg.def_no_suspend.insert(hdef) }
+    let analysis = compiler.suspend_analysis_run(m, final_cfg)
+
+    // Fail closed on any suspend barrier violation in reachable functions.
+    for v in analysis.violations {
+        if row_defs.contains(v.fn_def) {
+            fail compiler.BodyGap { reason: suspend_barrier_reason(v) }
+        }
+    }
+
+    for i in rows {
+        if analysis.may_suspend[i] {
+            let _ = p.cont.suspending_defs.insert(m.functions[i].def)
+        }
+    }
+    if p.cont.suspending_defs.is_empty() { return }
+
+    p.cont.active = true
+    p.heaps.has_cont = true
+    p.projected = true
+
+    // Build per-function continuation specs and register per-site `$ContFrame` subtypes.
+    for ri in 0..rows.len() {
+        let i = rows[ri]
+        let row = m.functions[i]
+        if !p.cont.suspending_defs.contains(row.def) { continue }
+        let f = row.function
+        let updates = writebacks_for(m, p, row.def, f)
+        let cells = cell_handles(m, p, f)?
+        let boxed = boxed_slot_set_for(p, f)
+        let lives = local_lives(f, updates)?
+        let locals = allocate_locals_ext(m, f, cells, updates, 1, boxed)?
+        let positions = compute_inst_positions(f)
+        let n = f.reg_types.len()
+        let base_local = 1 + f.params.len()
+
+        // Collect all suspend sites for this function in block/inst order.
+        let sites: Vec<ContSiteSpec> = []
+        let state_seq = 0u32
+        for b in 0..f.blocks.len() {
+            let block = f.blocks[b]
+            for j in 0..block.insts.len() {
+                let op = block.insts[j].op
+                let (is_susp, is_host) = match op {
+                    .CCall { sig, .. } => (sig.may_suspend, true)
+                    .Call { callee, .. } => (p.cont.suspending_defs.contains(callee), false)
+                    .CallFn { callee, .. } => {
+                        let cid = callable_id(m, p, f, callee)?
+                        let shape = p.shapes.values_view()[cid]
+                        let any_s = for tdef in shape.targets {
+                            if p.cont.suspending_defs.contains(tdef) { break true }
+                        } else { false }
+                        (any_s, false)
+                    }
+                    _ => (false, false)
+                }
+                if !is_susp { continue }
+                state_seq += 1
+                let site_at = positions[b][j]
+                let has_it = site_has_interrupt_take(f, b, j)
+                let seen_loc = Set.new<u64>()
+                let live_locals: Vec<u64> = []
+                let live_types: Vec<u32> = []
+                let live_boxed: Vec<bool> = []
+                for v in 0..lives.len() {
+                    if lives[v].first is .Some(first) && first < site_at && lives[v].last > site_at {
+                        let v_ty = if v < n { cells.get_cloned(v.to_u32()) ?? f.reg_types[v] } else { f.slots[v - n].ty }
+                        if !has_it && contains_linear(m, v_ty) {
+                            fail compiler.BodyGap { reason: "linear value live across suspend site without Interrupt teardown" }
+                        }
+                        add_live_local(locals.index[v], base_local, locals, mut seen_loc, mut live_locals, mut live_types, mut live_boxed)
+                    }
+                }
+                // Keep closure env live for CallFn re-dispatch on resume.
+                if op is .CallFn { callee, .. } {
+                    add_live_local(locals.index[callee.to_u64()], base_local, locals, mut seen_loc, mut live_locals, mut live_types, mut live_boxed)
+                }
+                // Keep Inout writeback base slot & index regs live across Call/CallFn resume.
+                match op {
+                    .Call { args, .. } | .CallFn { args, .. } => {
+                        for arg in args {
+                            if arg is .ByPlace { place, convention: .Inout } && writeback(m, compiler.place_ty(f, place)) {
+                                add_live_local(locals.index[n + place.root.to_u64()], base_local, locals, mut seen_loc, mut live_locals, mut live_types, mut live_boxed)
+                                for proj in place.projections {
+                                    if proj is .Index { index: idx_r, .. } {
+                                        add_live_local(locals.index[idx_r.to_u64()], base_local, locals, mut seen_loc, mut live_locals, mut live_types, mut live_boxed)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+                let gidx = p.heaps.cont_site_types.len()
+                p.heaps.cont_site_types.push(0)
+                sites.push(ContSiteSpec {
+                    block_idx: b,
+                    inst_idx: j,
+                    state_id: state_seq,
+                    global_site_idx: gidx,
+                    type_idx: 0,
+                    live_locals,
+                    live_types,
+                    live_boxed,
+                    is_host,
+                    has_interrupt_take: has_it,
+                })
+            }
+        }
+        p.cont.fn_specs.insert(row.def, ContFnSpec { fn_def: row.def, locals, sites })
+        if roots.contains(row.def) {
+            let ename = (f.export_name ?? (entry ?? fail compiler.BodyGap { reason: "expected @export" })).clone()
+            let eid = (p.cont.resumable_exports.len() + 1).to_u32()
+            p.cont.resumable_exports.push(ContExportSpec {
+                row_idx: i,
+                fn_def: row.def,
+                fn_id: p.imports.len() + ri,
+                name: ename,
+                export_id: eid,
+            })
+        }
+    }
+}
+
+priv fn resolve_cont_site_types(mut p: Plan) {
+    if !p.cont.active { return }
+    let defs: Vec<u32> = [k for k in p.cont.fn_specs.keys_view()]
+    for def in defs {
+        let .Some(spec) = p.cont.fn_specs.get_cloned(def) else { continue }
+        for si in 0..spec.sites.len() {
+            spec.sites[si].type_idx = p.heaps.cont_site_types[spec.sites[si].global_site_idx]
+        }
+        p.cont.fn_specs.insert(def, spec)
+    }
+}
+
+priv fn emit_cont_types(mut types: binfmt.ByteSink, m: compiler.BirModule, p: Plan) fails { compiler.BodyGap } {
+    // Emit $ContFrame, $ContCtx, $ContSession, and every per-site $ContFrame_k inside ONE
+    // recursive group (`0x4e <3 + N>`) so $ContFrame is self-referential and every per-site
+    // subtype has a distinct canonical type position under WasmGC iso-recursive typing.
+    let n_sites = p.heaps.cont_site_types.len()
+    types.push_u8(0x4e)
+    index(mut types, 3 + n_sites)
+    let cf = p.heaps.cont_frame
+    // 0: $ContFrame = (sub (struct (field (ref null $ContFrame)) (field i32)))
+    types.push_bytes([0x50, 0, 0x5f, 2, 0x63])
+    binfmt.push_sleb128(mut types, cf.to_i64())
+    types.push_bytes([0, 0x7f, 0])
+    // 1: $ContCtx = (struct (mut i32) (mut (ref null $ContFrame)) (mut i32) (mut i64) (mut eqref))
+    types.push_bytes([0x5f, 5, 0x7f, 1, 0x63])
+    binfmt.push_sleb128(mut types, cf.to_i64())
+    types.push_bytes([1, 0x7f, 1, 0x7e, 1, 0x6d, 1])
+    // 2: $ContSession = (struct (mut i32) (i32) (i32) (mut (ref null $ContFrame)) (mut i64) (mut eqref))
+    types.push_bytes([0x5f, 6, 0x7f, 1, 0x7f, 0, 0x7f, 0, 0x63])
+    binfmt.push_sleb128(mut types, cf.to_i64())
+    types.push_bytes([1, 0x7e, 1, 0x6d, 1])
+    // 3..3+N: per-site $ContFrame_k = (sub final $ContFrame (struct (ref null $ContFrame) i32 live...))
+    let defs: Vec<u32> = [k for k in p.cont.fn_specs.keys_view()]
+    for def in defs {
+        let .Some(spec) = p.cont.fn_specs.get_view(def) else { continue }
+        for site in spec.sites {
+            types.push_bytes([0x4f, 1])
+            index(mut types, cf)
+            types.push_u8(0x5f)
+            index(mut types, 2 + site.live_locals.len())
+            types.push_u8(0x63)
+            binfmt.push_sleb128(mut types, cf.to_i64())
+            types.push_bytes([0, 0x7f, 0])
+            for li in 0..site.live_locals.len() {
+                if site.live_boxed[li] {
+                    types.push_u8(0x6d)
+                } else {
+                    write_type(mut types, m, p, site.live_types[li])?
+                }
+                types.push_u8(0)
+            }
+        }
+    }
+}
+
+priv fn emit_decode_reply(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, dst_ty: u32, ctx_local: u64) fails { compiler.BodyGap } {
+    let ctx_ty = p.heaps.cont_ctx
+    match value_type(m, dst_ty)? {
+        0x6d => {
+            get(mut out, ctx_local)
+            cast_ref(mut out, ctx_ty)
+            field(mut out, ctx_ty, 4) // reply_ref
+            if m.types[base_type(m, dst_ty)] is .Struct || m.types[base_type(m, dst_ty)] is .Enum || m.types[base_type(m, dst_ty)] is .Tuple {
+                cast_ref(mut out, record_index(m, p, dst_ty)?)
+            }
+        }
+        0x7e => {
+            get(mut out, ctx_local)
+            cast_ref(mut out, ctx_ty)
+            field(mut out, ctx_ty, 3) // reply_i64
+        }
+        0x7d => {
+            get(mut out, ctx_local)
+            cast_ref(mut out, ctx_ty)
+            field(mut out, ctx_ty, 3)
+            out.push_bytes([0xa7, 0xbe]) // i32.wrap_i64; f32.reinterpret_i32
+        }
+        0x7c => {
+            get(mut out, ctx_local)
+            cast_ref(mut out, ctx_ty)
+            field(mut out, ctx_ty, 3)
+            out.push_u8(0xbf) // f64.reinterpret_i64
+        }
+        _ => {
+            get(mut out, ctx_local)
+            cast_ref(mut out, ctx_ty)
+            field(mut out, ctx_ty, 3)
+            out.push_u8(0xa7) // i32.wrap_i64
+        }
+    }
+}
+
+priv fn emit_save_frame(mut out: binfmt.ByteSink, p: Plan, site: ContSiteSpec, ctx_local: u64) {
+    let ctx_ty = p.heaps.cont_ctx
+    get(mut out, ctx_local)
+    cast_ref(mut out, ctx_ty)
+    // $ContFrame_k($ctx.head, site.state_id, live_locals...)
+    get(mut out, ctx_local)
+    cast_ref(mut out, ctx_ty)
+    field(mut out, ctx_ty, 1) // next = $ctx.head
+    constant(mut out, site.state_id.to_u64(), false)
+    for loc in site.live_locals {
+        get(mut out, loc)
+    }
+    gc(mut out, 0, site.type_idx)
+    field_set(mut out, ctx_ty, 1) // $ctx.head = new_frame
+}
+
+priv fn find_site_at(spec: ContFnSpec, b: u64, j: u64) -> Option<u64> {
+    for si in 0..spec.sites.len() {
+        if spec.sites[si].block_idx == b && spec.sites[si].inst_idx == j {
+            return .Some(si)
+        }
+    }
+    .None
+}
+
+priv fn suspending_function_body(m: compiler.BirModule, mut p: Plan, f: compiler.BirFunction, updates: Vec<u32>, spec: ContFnSpec) -> binfmt.ByteSink fails { compiler.BodyGap } {
+    let out = binfmt.ByteSink.new()
+    let cells = cell_handles(m, p, f)?
+    p.locals = spec.locals.clone()
+
+    // Compute maximum Inout writeback slots needed at any suspending Call/CallFn so
+    // writebacks are held in typed locals and applied ONLY on normal completion (`mode == 0`).
+    let wb_types: Vec<u32> = []
+    let site_wb_base: Vec<u64> = Vec.filled(spec.sites.len(), 0u64)
+    for si in 0..spec.sites.len() {
+        let site = spec.sites[si]
+        site_wb_base[si] = wb_types.len()
+        if !site.is_host {
+            let op = f.blocks[site.block_idx].insts[site.inst_idx].op
+            match op {
+                .Call { args, .. } | .CallFn { args, .. } => {
+                    for arg in args {
+                        if arg is .ByPlace { place, convention: .Inout } && writeback(m, compiler.place_ty(f, place)) {
+                            wb_types.push(compiler.place_ty(f, place))
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    // Declare locals: allocated locals, pc, scratch (2 eqref, 1 i32, 1 i64, [1 f32, 1 f64]),
+    // plus `wb_types` temporaries!
+    let scratch_groups: u64 = if p.has_floats { 6 } else { 4 }
+    let scratch_count: u64 = if p.has_floats { 7 } else { 5 } // pc + 2 eqref + i32 + i64 [+ f32 + f64]
+    let wb_local_start = p.locals.pc + scratch_count
+    index(mut out, p.locals.types.len() + scratch_groups + wb_types.len())
+    for li in 0..p.locals.types.len() {
+        out.push_u8(1)
+        if p.locals.boxed[li] { out.push_u8(0x6d) }
+        else { write_type(mut out, m, p, p.locals.types[li])? }
+    }
+    out.push_bytes([1, 0x7f]) // pc
+    out.push_bytes([2, 0x6d, 1, 0x7f, 1, 0x7e]) // tmp+0, tmp+1, tmp+2, tmp+3
+    if p.has_floats { out.push_bytes([1, 0x7d, 1, 0x7c]) } // tmp+4, tmp+5
+    for wty in wb_types {
+        out.push_u8(1)
+        write_type(mut out, m, p, wty)?
+    }
+
+    // Build segment layout: split BIR blocks at suspend sites so br_table jumps directly
+    // to each resume target without re-executing earlier instructions in the same block.
+    let block_seg: Vec<u64> = Vec.filled(f.blocks.len(), 0u64)
+    let site_resume_seg: Vec<u64> = Vec.filled(spec.sites.len(), 0u64)
+    let seg_count = 0u64
+    for b in 0..f.blocks.len() {
+        block_seg[b] = seg_count
+        let cur_seg = seg_count
+        let seg_has_insts = false
+        seg_count += 1
+        let block = f.blocks[b]
+        for j in 0..block.insts.len() {
+            if find_site_at(spec, b, j) is .Some(si) {
+                let site = spec.sites[si]
+                if site.is_host {
+                    // Host CCall runs in `cur_seg`; resume lands in a fresh segment right AFTER `j`.
+                    cur_seg = seg_count
+                    site_resume_seg[si] = cur_seg
+                    seg_count += 1
+                    seg_has_insts = false
+                } else {
+                    // Suspending Call/CallFn: resume lands AT `j`. Split before `j` if earlier insts ran.
+                    if seg_has_insts {
+                        cur_seg = seg_count
+                        seg_count += 1
+                    }
+                    site_resume_seg[si] = cur_seg
+                    seg_has_insts = true
+                }
+            } else {
+                seg_has_insts = true
+            }
+        }
+    }
+
+    // Build dispatch table (`pc -> segment`): 0 is entry segment 0, followed by every back-edge
+    // target segment and every resume target segment.
+    let seg_to_pc: Vec<u64> = Vec.filled(seg_count, 0u64)
+    let table: Vec<u64> = [0u64]
+    for b in 0..f.blocks.len() {
+        let from_seg = if b + 1 < f.blocks.len() { block_seg[b + 1] - 1 } else { seg_count - 1 }
+        for target in compiler.successors(f.blocks[b].term) {
+            let tseg = block_seg[target.to_u64()]
+            if tseg <= from_seg && tseg > 0 && seg_to_pc[tseg] == 0 {
+                seg_to_pc[tseg] = table.len()
+                table.push(tseg)
+            }
+        }
+    }
+    for si in 0..spec.sites.len() {
+        let rseg = site_resume_seg[si]
+        if rseg > 0 && seg_to_pc[rseg] == 0 {
+            seg_to_pc[rseg] = table.len()
+            table.push(rseg)
+        }
+    }
+
+    // Prologue:
+    //   if ($ctx.mode == 0) { copy params into slots, box MutCell slots, pc = 0 }
+    //   else { pop $frame from $ctx.head, dispatch on $frame.state to restore locals & set pc }
+    let ctx_ty = p.heaps.cont_ctx
+    let cf_ty = p.heaps.cont_frame
+    let tmp = scratch(p)
+    get(mut out, 0)
+    cast_ref(mut out, ctx_ty)
+    field(mut out, ctx_ty, 0)
+    out.push_bytes([0x45, 0x04, 0x40]) // mode == 0 (fresh call)
+    let param_slots = Set.new<u32>()
+    for i in 0..f.params.len() {
+        let slot = f.params[i].slot
+        let _ = param_slots.insert(slot)
+        if is_boxed_param(p, f.def, slot) {
+            get(mut out, 1 + i)
+            set(mut out, slot_id(p, slot))
+        } else if is_boxed_slot(p, f.def, slot) {
+            let cell_ty = mut_cell_type_id(m, p, f.params[i].ty)?
+            get(mut out, 1 + i)
+            gc(mut out, 0, cell_ty)
+            set(mut out, slot_id(p, slot))
+        } else {
+            get(mut out, 1 + i)
+            set(mut out, slot_id(p, slot))
+        }
+    }
+    for s in 0..f.slots.len() {
+        let su = s.to_u32()
+        if !param_slots.contains(su) && is_boxed_slot(p, f.def, su) {
+            let sty = f.slots[s].ty
+            let cell_ty = mut_cell_type_id(m, p, sty)?
+            default_value(mut out, m, p, sty)?
+            gc(mut out, 0, cell_ty)
+            set(mut out, slot_id(p, su))
+        }
+    }
+    constant(mut out, 0, false)
+    set(mut out, p.locals.pc)
+    out.push_u8(0x05) // else (mode == 2 RESUMING || mode == 3 CANCELLING)
+    // Pop head frame into tmp (eqref) and state_id into tmp+2 (i32)
+    get(mut out, 0)
+    cast_ref(mut out, ctx_ty)
+    field(mut out, ctx_ty, 1)
+    tee(mut out, tmp)
+    out.push_bytes([0xd1, 0x04, 0x40, 0x00, 0x0b]) // trap if frame chain unexpectedly null
+    get(mut out, 0)
+    cast_ref(mut out, ctx_ty)
+    get(mut out, tmp)
+    cast_ref(mut out, cf_ty)
+    field(mut out, cf_ty, 0) // frame.next
+    field_set(mut out, ctx_ty, 1)
+    get(mut out, tmp)
+    cast_ref(mut out, cf_ty)
+    field(mut out, cf_ty, 1) // frame.state
+    set(mut out, tmp + 2)
+    out.push_bytes([0x02, 0x40]) // block $dispatched
+    for si in 0..spec.sites.len() {
+        let site = spec.sites[si]
+        get(mut out, tmp + 2)
+        constant(mut out, site.state_id.to_u64(), false)
+        out.push_bytes([0x46, 0x04, 0x40])
+        for li in 0..site.live_locals.len() {
+            get(mut out, tmp)
+            cast_ref(mut out, site.type_idx)
+            field(mut out, site.type_idx, 2 + li)
+            set(mut out, site.live_locals[li])
+        }
+        if site.is_host {
+            let .CCall { dst, .. } = f.blocks[site.block_idx].insts[site.inst_idx].op else {
+                fail compiler.BodyGap { reason: "expected host CCall at suspend site" }
+            }
+            // If mode == 3 (CANCELLING): switch to 4 (INTERRUPTED) and either zero-return or fall into InterruptTake.
+            get(mut out, 0)
+            cast_ref(mut out, ctx_ty)
+            field(mut out, ctx_ty, 0)
+            constant(mut out, 3, false)
+            out.push_bytes([0x46, 0x04, 0x40])
+            get(mut out, 0)
+            cast_ref(mut out, ctx_ty)
+            constant(mut out, 4, false)
+            field_set(mut out, ctx_ty, 0)
+            if !site.has_interrupt_take {
+                emit_zero_return(mut out, m, p, f, updates)?
+            }
+            out.push_u8(0x05)
+            // mode == 2 (RESUMING): reset to 0 (RUNNING) and decode reply into dst.
+            get(mut out, 0)
+            cast_ref(mut out, ctx_ty)
+            constant(mut out, 0, false)
+            field_set(mut out, ctx_ty, 0)
+            emit_decode_reply(mut out, m, p, f.reg_types[dst.to_u64()], 0)?
+            set(mut out, reg(p, dst))
+            out.push_u8(0x0b)
+        }
+        constant(mut out, seg_to_pc[site_resume_seg[si]], false)
+        set(mut out, p.locals.pc)
+        out.push_bytes([0x0c, 1, 0x0b]) // br $dispatched
+    }
+    out.push_bytes([0x00, 0x0b]) // unreachable; end $dispatched
+    out.push_u8(0x0b) // end if (mode == 0)
+
+    // Open loop + segment block ladder + br_table dispatch
+    out.push_bytes([0x03, 0x40, 0x02, 0x40])
+    for _ in 1..seg_count { out.push_bytes([0x02, 0x40]) }
+    out.push_bytes([0x02, 0x40])
+    get(mut out, p.locals.pc)
+    out.push_u8(0x0e)
+    index(mut out, table.len())
+    for target in table { index(mut out, target) }
+    index(mut out, seg_count)
+    out.push_u8(0x0b)
+
+    // Emit each BIR block across its segments
+    let emitted_seg = 0u64
+    for b in 0..f.blocks.len() {
+        let block = f.blocks[b]
+        if block.id.to_u64() != b { fail compiler.BodyGap { reason: "non-contiguous block ids" } }
+        if emitted_seg > 0 { out.push_u8(0x0b) }
+        let cur_seg = block_seg[b]
+        let seg_has_insts = false
+        for j in 0..block.insts.len() {
+            let inst = block.insts[j]
+            if find_site_at(spec, b, j) is .Some(si) {
+                let site = spec.sites[si]
+                if site.is_host {
+                    // Emit the `@suspend` host CCall
+                    emit_inst(mut out, m, mut p, f, cells, inst, .Some(0))?
+                    // Check if host called `blood_gc_park` (`$ctx.mode == 1`)
+                    get(mut out, 0)
+                    cast_ref(mut out, ctx_ty)
+                    field(mut out, ctx_ty, 0)
+                    constant(mut out, 1, false)
+                    out.push_bytes([0x46, 0x04, 0x40])
+                    emit_save_frame(mut out, p, site, 0)
+                    emit_zero_return(mut out, m, p, f, updates)?
+                    out.push_u8(0x0b)
+                    // Close this segment and open the post-host resume segment!
+                    out.push_u8(0x0b)
+                    cur_seg += 1
+                    emitted_seg = cur_seg
+                    seg_has_insts = false
+                } else {
+                    if seg_has_insts {
+                        out.push_u8(0x0b)
+                        cur_seg += 1
+                        emitted_seg = cur_seg
+                    }
+                    emit_suspending_call(mut out, m, mut p, f, updates, site, inst, wb_local_start + site_wb_base[si])?
+                    seg_has_insts = true
+                }
+            } else {
+                emit_inst(mut out, m, mut p, f, cells, inst, .Some(0))?
+                seg_has_insts = true
+            }
+        }
+        terminate_seg(mut out, m, p, f, block.term, seg_to_pc, block_seg, cur_seg, updates)?
+        emitted_seg = cur_seg + 1
+    }
+    out.push_bytes([0x0b, 0x00, 0x0b, 0x00, 0x0b])
+    out
+}
+
+priv fn emit_suspending_call(mut out: binfmt.ByteSink, m: compiler.BirModule, mut p: Plan, f: compiler.BirFunction, updates: Vec<u32>, site: ContSiteSpec, inst: compiler.BirInst, wb_base: u64) fails { compiler.BodyGap } {
+    let ctx_ty = p.heaps.cont_ctx
+    match inst.op {
+        .Call { dst, callee, args } => {
+            let wb_places: Vec<compiler.BirPlace> = []
+            for arg in args {
+                if arg is .ByPlace { place, convention: .Inout } && writeback(m, compiler.place_ty(f, place)) {
+                    wb_places.push(place.clone())
+                } else if arg is .ByValue { reg: r, convention: .Inout } && writeback(m, f.reg_types[r.to_u64()]) {
+                    fail compiler.BodyGap { reason: "mutable argument without a place" }
+                }
+            }
+            let callee_id = p.functions.get(callee) ?? fail compiler.BodyGap { reason: "unknown function" }
+            let callee_idx: u64 = for ri in 0..m.functions.len() {
+                if m.functions[ri].def == callee { break ri }
+            } else { fail compiler.BodyGap { reason: "missing callee function" } }
+            let callee_fn = m.functions[callee_idx].function
+            // Fresh invocation (`mode == 0`) passes real arguments; resume/cancel passes defaults.
+            get(mut out, 0)
+            cast_ref(mut out, ctx_ty)
+            field(mut out, ctx_ty, 0)
+            out.push_bytes([0x45, 0x04, 0x40])
+            get(mut out, 0)
+            arguments(mut out, m, p, f, args)?
+            out.push_u8(0x10)
+            index(mut out, callee_id)
+            for k in 0..wb_places.len() {
+                set(mut out, wb_base + (wb_places.len() - 1 - k))
+            }
+            set(mut out, reg(p, dst))
+            out.push_u8(0x05)
+            get(mut out, 0)
+            for param in callee_fn.params {
+                if is_boxed_param(p, callee, param.slot) {
+                    out.push_bytes([0xd0, 0x6d])
+                } else {
+                    default_value(mut out, m, p, param.ty)?
+                }
+            }
+            out.push_u8(0x10)
+            index(mut out, callee_id)
+            for k in 0..wb_places.len() {
+                set(mut out, wb_base + (wb_places.len() - 1 - k))
+            }
+            set(mut out, reg(p, dst))
+            out.push_u8(0x0b)
+            emit_post_suspending_call(mut out, m, p, f, updates, site, wb_places, wb_base)?
+        }
+        .CallFn { dst, callee, args } => {
+            let wb_places: Vec<compiler.BirPlace> = []
+            for arg in args {
+                if arg is .ByPlace { place, convention: .Inout } && writeback(m, compiler.place_ty(f, place)) {
+                    wb_places.push(place.clone())
+                } else if arg is .ByValue { reg: r, convention: .Inout } && writeback(m, f.reg_types[r.to_u64()]) {
+                    fail compiler.BodyGap { reason: "mutable closure argument without a place" }
+                }
+            }
+            let id = callable_id(m, p, f, callee)?
+            let shape = p.shapes.values_view()[id]
+            out.push_bytes([0x02, 0x40])
+            for k in 0..shape.targets.len() {
+                let target_def = shape.targets[k]
+                let target_id = p.functions.get(target_def) ?? fail compiler.BodyGap { reason: "unknown function" }
+                let target_susp = p.cont.suspending_defs.contains(target_def)
+                get(mut out, reg(p, callee))
+                cast_ref(mut out, id)
+                field(mut out, id, 0)
+                constant(mut out, k, false)
+                out.push_bytes([0x46, 0x04, 0x40])
+                if target_susp {
+                    let target_idx: u64 = for ri in 0..m.functions.len() {
+                        if m.functions[ri].def == target_def { break ri }
+                    } else { fail compiler.BodyGap { reason: "missing closure target" } }
+                    let target_fn = m.functions[target_idx].function
+                    get(mut out, 0)
+                    cast_ref(mut out, ctx_ty)
+                    field(mut out, ctx_ty, 0)
+                    out.push_bytes([0x45, 0x04, 0x40])
+                    get(mut out, 0)
+                    arguments(mut out, m, p, f, args)?
+                    let end = if k + 1 < shape.starts.len() { shape.starts[k + 1] } else { shape.fields.len() }
+                    for i in shape.starts[k]..end {
+                        get(mut out, reg(p, callee))
+                        cast_ref(mut out, id)
+                        field(mut out, id, i + 1)
+                    }
+                    out.push_u8(0x10)
+                    index(mut out, target_id)
+                    for wi in 0..wb_places.len() { set(mut out, wb_base + (wb_places.len() - 1 - wi)) }
+                    set(mut out, reg(p, dst))
+                    out.push_u8(0x05)
+                    get(mut out, 0)
+                    for param in target_fn.params {
+                        if is_boxed_param(p, target_def, param.slot) { out.push_bytes([0xd0, 0x6d]) }
+                        else { default_value(mut out, m, p, param.ty)? }
+                    }
+                    out.push_u8(0x10)
+                    index(mut out, target_id)
+                    for wi in 0..wb_places.len() { set(mut out, wb_base + (wb_places.len() - 1 - wi)) }
+                    set(mut out, reg(p, dst))
+                    out.push_u8(0x0b)
+                } else {
+                    arguments(mut out, m, p, f, args)?
+                    let end = if k + 1 < shape.starts.len() { shape.starts[k + 1] } else { shape.fields.len() }
+                    for i in shape.starts[k]..end {
+                        get(mut out, reg(p, callee))
+                        cast_ref(mut out, id)
+                        field(mut out, id, i + 1)
+                    }
+                    out.push_u8(0x10)
+                    index(mut out, target_id)
+                    for wi in 0..wb_places.len() { set(mut out, wb_base + (wb_places.len() - 1 - wi)) }
+                    set(mut out, reg(p, dst))
+                }
+                out.push_bytes([0x0c, 1, 0x0b])
+            }
+            out.push_bytes([0x00, 0x0b])
+            emit_post_suspending_call(mut out, m, p, f, updates, site, wb_places, wb_base)?
+        }
+        _ => fail compiler.BodyGap { reason: "unexpected op at suspending call site" }
+    }
+}
+
+priv fn emit_post_suspending_call(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, updates: Vec<u32>, site: ContSiteSpec, wb_places: Vec<compiler.BirPlace>, wb_base: u64) fails { compiler.BodyGap } {
+    let ctx_ty = p.heaps.cont_ctx
+    // Check `$ctx.mode`:
+    //   0 (RUNNING): apply writebacks normally and continue
+    //   1 (PARKING): save `$ContFrame_k` onto `$ctx.head` and return defaults
+    //   4 (INTERRUPTED): if `!site.has_interrupt_take` return defaults, else fall through to `InterruptTake`!
+    get(mut out, 0)
+    cast_ref(mut out, ctx_ty)
+    field(mut out, ctx_ty, 0)
+    out.push_bytes([0x45, 0x04, 0x40]) // mode == 0
+    for wi in 0..wb_places.len() {
+        let rev = wb_places.len() - 1 - wi
+        get(mut out, wb_base + rev)
+        store(mut out, m, p, f, wb_places[rev])?
+    }
+    out.push_u8(0x05)
+    get(mut out, 0)
+    cast_ref(mut out, ctx_ty)
+    field(mut out, ctx_ty, 0)
+    constant(mut out, 1, false)
+    out.push_bytes([0x46, 0x04, 0x40]) // mode == 1 (PARKING)
+    emit_save_frame(mut out, p, site, 0)
+    emit_zero_return(mut out, m, p, f, updates)?
+    if !site.has_interrupt_take {
+        out.push_u8(0x05)
+        emit_zero_return(mut out, m, p, f, updates)?
+    }
+    out.push_bytes([0x0b, 0x0b])
+}
+
+priv fn terminate_seg(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, term: compiler.BirTerminator, seg_to_pc: Vec<u64>, block_seg: Vec<u64>, from_seg: u64, updates: Vec<u32>) fails { compiler.BodyGap } {
+    let pc = p.locals.pc
+    match term {
+        .Return { value, .. } => {
+            get(mut out, reg(p, value))
+            for slot in updates { load_slot_value(mut out, m, p, f, slot)? }
+            out.push_u8(0x0f)
+        }
+        .Trap => out.push_u8(0)
+        .Interrupt => {
+            get(mut out, 0)
+            cast_ref(mut out, p.heaps.cont_ctx)
+            constant(mut out, 4, false)
+            field_set(mut out, p.heaps.cont_ctx, 0)
+            emit_zero_return(mut out, m, p, f, updates)?
+        }
+        .Jump { target } => jump(mut out, pc, seg_to_pc, from_seg, block_seg[target.to_u64()], false)
+        .Branch { cond, then_bb, else_bb, .. } => {
+            let tseg = block_seg[then_bb.to_u64()]
+            let eseg = block_seg[else_bb.to_u64()]
+            get(mut out, reg(p, cond))
+            if tseg == from_seg + 1 {
+                out.push_u8(0x45)
+                jump(mut out, pc, seg_to_pc, from_seg, eseg, true)
+            } else {
+                jump(mut out, pc, seg_to_pc, from_seg, tseg, true)
+                jump(mut out, pc, seg_to_pc, from_seg, eseg, false)
+            }
+        }
+        .Switch { discr, discr_ty, cases, default_bb } => {
+            let wide = compiler.bit_width(discr_ty) == 64
+            for c in cases {
+                get(mut out, reg(p, discr))
+                constant(mut out, compiler.canonical_scalar_bits(discr_ty, c.case), wide)
+                out.push_u8(if wide { 0x51 } else { 0x46 })
+                jump(mut out, pc, seg_to_pc, from_seg, block_seg[c.block.to_u64()], true)
+            }
+            jump(mut out, pc, seg_to_pc, from_seg, block_seg[default_bb.to_u64()], false)
+        }
+    }
+}
+
+priv fn emit_cont_helpers(mut types: binfmt.ByteSink, mut funcs: binfmt.ByteSink, mut exports: binfmt.ByteSink, mut code: binfmt.ByteSink, names: Set<str>, first: u64, heap_count: u64, p: Plan) fails { compiler.BodyGap } {
+    let helpers = cont_helper_names()
+    let ctx_ty = p.heaps.cont_ctx
+    let sess_ty = p.heaps.cont_session
+    // 0: blood_gc_park(i32) -> ()
+    types.push_bytes([0x60, 1, 0x7f, 0])
+    // 1: blood_gc_session_done(eqref) -> i32
+    types.push_bytes([0x60, 1, 0x6d, 1, 0x7f])
+    // 2: blood_gc_session_effect(eqref) -> i32
+    types.push_bytes([0x60, 1, 0x6d, 1, 0x7f])
+    // 3: blood_gc_session_result_i64(eqref) -> i64
+    types.push_bytes([0x60, 1, 0x6d, 1, 0x7e])
+    // 4: blood_gc_session_result_ref(eqref) -> eqref
+    types.push_bytes([0x60, 1, 0x6d, 1, 0x6d])
+    // 5: blood_gc_cont_live_count() -> i32
+    types.push_bytes([0x60, 0, 1, 0x7f])
+
+    for i in 0..helpers.len() {
+        if names.contains(helpers[i]) { fail compiler.BodyGap { reason: "reserved continuation export ${helpers[i]}" } }
+        index(mut funcs, heap_count + first + i)
+        blob(mut exports, helpers[i])
+        exports.push_u8(0)
+        index(mut exports, first + i)
+        let out = binfmt.ByteSink.new()
+        if i == 0 {
+            // blood_gc_park(tag): requires active ctx in RUNNING (mode == 0); sets mode = 1, effect = tag.
+            index(mut out, 1)
+            out.push_bytes([1, 0x63])
+            binfmt.push_sleb128(mut out, ctx_ty.to_i64())
+            global_get(mut out, p.g_active_ctx)
+            tee(mut out, 1)
+            out.push_u8(0xd1)
+            guard(mut out)
+            get(mut out, 1)
+            field(mut out, ctx_ty, 0)
+            out.push_bytes([0x45, 0x45]) // mode != 0
+            guard(mut out)
+            get(mut out, 1)
+            constant(mut out, 1, false)
+            field_set(mut out, ctx_ty, 0)
+            get(mut out, 1)
+            get(mut out, 0)
+            field_set(mut out, ctx_ty, 2)
+        } else if i == 1 {
+            // blood_gc_session_done(s): returns 1 if live == 0, else 0.
+            out.push_u8(0)
+            get(mut out, 0)
+            cast_ref(mut out, sess_ty)
+            field(mut out, sess_ty, 0)
+            out.push_u8(0x45)
+        } else if i == 2 {
+            // blood_gc_session_effect(s): returns s.effect.
+            out.push_u8(0)
+            get(mut out, 0)
+            cast_ref(mut out, sess_ty)
+            field(mut out, sess_ty, 2)
+        } else if i == 3 {
+            // blood_gc_session_result_i64(s): returns s.res_i64.
+            out.push_u8(0)
+            get(mut out, 0)
+            cast_ref(mut out, sess_ty)
+            field(mut out, sess_ty, 4)
+        } else if i == 4 {
+            // blood_gc_session_result_ref(s): returns s.res_ref.
+            out.push_u8(0)
+            get(mut out, 0)
+            cast_ref(mut out, sess_ty)
+            field(mut out, sess_ty, 5)
+        } else {
+            // blood_gc_cont_live_count(): returns $g_live_conts.
+            out.push_u8(0)
+            global_get(mut out, p.g_live_conts)
+        }
+        out.push_u8(0x0b)
+        blob(mut code, out.view())
+    }
+}
+
+priv fn emit_encode_result(mut out: binfmt.ByteSink, m: compiler.BirModule, ret_ty: u32, ret_local: u64) fails { compiler.BodyGap } {
+    // Pushes (res_i64: i64, res_ref: eqref) onto the operand stack.
+    match value_type(m, ret_ty)? {
+        0x6d => {
+            constant(mut out, 0, true)
+            get(mut out, ret_local)
+        }
+        0x7e => {
+            get(mut out, ret_local)
+            out.push_bytes([0xd0, 0x6d])
+        }
+        0x7d => {
+            get(mut out, ret_local)
+            out.push_bytes([0xbc, 0xad, 0xd0, 0x6d]) // i32.reinterpret_f32; i64.extend_i32_u; null
+        }
+        0x7c => {
+            get(mut out, ret_local)
+            out.push_bytes([0xbd, 0xd0, 0x6d]) // i64.reinterpret_f64; null
+        }
+        _ => {
+            get(mut out, ret_local)
+            out.push_bytes([0xad, 0xd0, 0x6d]) // i64.extend_i32_u; null
+        }
+    }
+}
+
+priv fn emit_finish_session(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, export_id: u32, ret_ty: u32, ctx_local: u64, ret_local: u64) fails { compiler.BodyGap } {
+    let ctx_ty = p.heaps.cont_ctx
+    let cf_ty = p.heaps.cont_frame
+    let sess_ty = p.heaps.cont_session
+    // If $ctx.mode == 1 (PARKING): live_conts += 1, return $ContSession { live: 1, export_id, effect, head, 0, null }
+    // Else (completed): return $ContSession { live: 0, export_id, 0, null, res_i64, res_ref }
+    get(mut out, ctx_local)
+    field(mut out, ctx_ty, 0)
+    constant(mut out, 1, false)
+    out.push_bytes([0x46, 0x04, 0x6d])
+    global_get(mut out, p.g_live_conts)
+    out.push_bytes([0x41, 1, 0x6a])
+    global_set(mut out, p.g_live_conts)
+    constant(mut out, 1, false)
+    constant(mut out, export_id.to_u64(), false)
+    get(mut out, ctx_local); field(mut out, ctx_ty, 2) // effect
+    get(mut out, ctx_local); field(mut out, ctx_ty, 1) // head
+    constant(mut out, 0, true)
+    out.push_bytes([0xd0, 0x6d])
+    gc(mut out, 0, sess_ty)
+    out.push_u8(0x05)
+    constant(mut out, 0, false)
+    constant(mut out, export_id.to_u64(), false)
+    constant(mut out, 0, false)
+    out.push_u8(0xd0); binfmt.push_sleb128(mut out, cf_ty.to_i64())
+    emit_encode_result(mut out, m, ret_ty, ret_local)?
+    gc(mut out, 0, sess_ty)
+    out.push_u8(0x0b)
+}
+
+priv fn emit_cont_wrappers(mut types: binfmt.ByteSink, mut funcs: binfmt.ByteSink, mut exports: binfmt.ByteSink, mut code: binfmt.ByteSink, mut names: Set<str>, first: u64, heap_count: u64, m: compiler.BirModule, p: Plan) fails { compiler.BodyGap } {
+    let ctx_ty = p.heaps.cont_ctx
+    let cf_ty = p.heaps.cont_frame
+    let sess_ty = p.heaps.cont_session
+    let next_fn = first
+    for exp in p.cont.resumable_exports {
+        let f = m.functions[exp.row_idx].function
+        let start_name = "${exp.name}_start"
+        let resume_name = "${exp.name}_resume"
+        let cancel_name = "${exp.name}_cancel"
+        for wn in [start_name.clone(), resume_name.clone(), cancel_name.clone()] {
+            if !names.insert(wn.clone()) { fail compiler.BodyGap { reason: "duplicate resumable export $wn" } }
+        }
+        let owned = owned_packet(m, f)
+        let packet = owned || packet_export(m, f)
+
+        // 1. `<name>_start(params...) -> eqref`
+        types.push_u8(0x60)
+        index(mut types, f.params.len())
+        for param in f.params {
+            parameter(mut types, m, p, param.ty, !packet)?
+        }
+        types.push_bytes([1, 0x6d])
+        index(mut funcs, heap_count + next_fn)
+        blob(mut exports, start_name)
+        exports.push_u8(0)
+        index(mut exports, next_fn)
+        next_fn += 1
+
+        let s_out = binfmt.ByteSink.new()
+        let n_p = f.params.len()
+        // Locals: n_p: ctx, n_p+1: prev_ctx, n_p+2: ret
+        index(mut s_out, 2)
+        s_out.push_bytes([2, 0x63])
+        binfmt.push_sleb128(mut s_out, ctx_ty.to_i64())
+        s_out.push_u8(1)
+        write_type(mut s_out, m, p, f.return_type)?
+        emit_export_guards(mut s_out, m, p, f, 0)
+        // ctx = $ContCtx(0, null, 0, 0, null)
+        constant(mut s_out, 0, false)
+        s_out.push_u8(0xd0); binfmt.push_sleb128(mut s_out, cf_ty.to_i64())
+        constant(mut s_out, 0, false)
+        constant(mut s_out, 0, true)
+        s_out.push_bytes([0xd0, 0x6d])
+        gc(mut s_out, 0, ctx_ty)
+        set(mut s_out, n_p)
+        // Save & install $g_active_ctx (re-entrancy safe!)
+        global_get(mut s_out, p.g_active_ctx)
+        set(mut s_out, n_p + 1)
+        get(mut s_out, n_p)
+        global_set(mut s_out, p.g_active_ctx)
+        // Call `<name>_body(ctx, params...)`
+        get(mut s_out, n_p)
+        for pi in 0..n_p { get(mut s_out, pi) }
+        s_out.push_u8(0x10)
+        index(mut s_out, exp.fn_id)
+        set(mut s_out, n_p + 2)
+        // Restore $g_active_ctx
+        get(mut s_out, n_p + 1)
+        global_set(mut s_out, p.g_active_ctx)
+        emit_finish_session(mut s_out, m, p, exp.export_id, f.return_type, n_p, n_p + 2)?
+        s_out.push_u8(0x0b)
+        blob(mut code, s_out.view())
+
+        // 2. `<name>_resume(session: eqref, reply_i64: i64, reply_ref: eqref) -> eqref`
+        types.push_bytes([0x60, 3, 0x6d, 0x7e, 0x6d, 1, 0x6d])
+        index(mut funcs, heap_count + next_fn)
+        blob(mut exports, resume_name)
+        exports.push_u8(0)
+        index(mut exports, next_fn)
+        next_fn += 1
+
+        let r_out = binfmt.ByteSink.new()
+        // Params: 0:session(eqref), 1:reply_i64(i64), 2:reply_ref(eqref)
+        // Locals: 3:sess(ref null $ContSession), 4:ctx, 5:prev_ctx, 6:ret
+        index(mut r_out, 3)
+        r_out.push_bytes([1, 0x63])
+        binfmt.push_sleb128(mut r_out, sess_ty.to_i64())
+        r_out.push_bytes([2, 0x63])
+        binfmt.push_sleb128(mut r_out, ctx_ty.to_i64())
+        r_out.push_u8(1)
+        write_type(mut r_out, m, p, f.return_type)?
+        // Validate session: non-null, ref.test $ContSession, live == 1, export_id == exp.export_id
+        // On invalid/stale/wrong-export: return null eqref without touching live count or poisoning instance.
+        r_out.push_bytes([0x02, 0x40])
+        get(mut r_out, 0); ref_test(mut r_out, sess_ty); r_out.push_bytes([0x45, 0x0d, 0])
+        get(mut r_out, 0); cast_ref(mut r_out, sess_ty); set(mut r_out, 3)
+        get(mut r_out, 3); field(mut r_out, sess_ty, 0); constant(mut r_out, 1, false); r_out.push_bytes([0x47, 0x0d, 0])
+        get(mut r_out, 3); field(mut r_out, sess_ty, 1); constant(mut r_out, exp.export_id.to_u64(), false); r_out.push_bytes([0x47, 0x0d, 0])
+        // Consume session (single-use!): live = 0, decrement $g_live_conts, steal head, clear session.head = null
+        get(mut r_out, 3); constant(mut r_out, 0, false); field_set(mut r_out, sess_ty, 0)
+        global_get(mut r_out, p.g_live_conts); r_out.push_bytes([0x41, 1, 0x6b]); global_set(mut r_out, p.g_live_conts)
+        // ctx = $ContCtx(2 RESUMING, sess.head, 0, reply_i64, reply_ref)
+        constant(mut r_out, 2, false)
+        get(mut r_out, 3); field(mut r_out, sess_ty, 3)
+        constant(mut r_out, 0, false)
+        get(mut r_out, 1)
+        get(mut r_out, 2)
+        gc(mut r_out, 0, ctx_ty)
+        set(mut r_out, 4)
+        get(mut r_out, 3); r_out.push_u8(0xd0); binfmt.push_sleb128(mut r_out, cf_ty.to_i64()); field_set(mut r_out, sess_ty, 3)
+        // Save & install $g_active_ctx
+        global_get(mut r_out, p.g_active_ctx); set(mut r_out, 5)
+        get(mut r_out, 4); global_set(mut r_out, p.g_active_ctx)
+        // Call `<name>_body(ctx, default_params...)`
+        get(mut r_out, 4)
+        for param in f.params { default_value(mut r_out, m, p, param.ty)? }
+        r_out.push_u8(0x10)
+        index(mut r_out, exp.fn_id)
+        set(mut r_out, 6)
+        // Restore $g_active_ctx
+        get(mut r_out, 5); global_set(mut r_out, p.g_active_ctx)
+        emit_finish_session(mut r_out, m, p, exp.export_id, f.return_type, 4, 6)?
+        r_out.push_bytes([0x0f, 0x0b])
+        // Invalid/stale session returns null eqref.
+        r_out.push_bytes([0xd0, 0x6d, 0x0b])
+        blob(mut code, r_out.view())
+
+        // 3. `<name>_cancel(session: eqref) -> i32` (0 ok, -1 invalid/stale/wrong-export)
+        types.push_bytes([0x60, 1, 0x6d, 1, 0x7f])
+        index(mut funcs, heap_count + next_fn)
+        blob(mut exports, cancel_name)
+        exports.push_u8(0)
+        index(mut exports, next_fn)
+        next_fn += 1
+
+        let c_out = binfmt.ByteSink.new()
+        // Params: 0:session(eqref)
+        // Locals: 1:sess, 2:ctx, 3:prev_ctx
+        index(mut c_out, 2)
+        c_out.push_bytes([1, 0x63])
+        binfmt.push_sleb128(mut c_out, sess_ty.to_i64())
+        c_out.push_bytes([2, 0x63])
+        binfmt.push_sleb128(mut c_out, ctx_ty.to_i64())
+        c_out.push_bytes([0x02, 0x40])
+        get(mut c_out, 0); ref_test(mut c_out, sess_ty); c_out.push_bytes([0x45, 0x0d, 0])
+        get(mut c_out, 0); cast_ref(mut c_out, sess_ty); set(mut c_out, 1)
+        get(mut c_out, 1); field(mut c_out, sess_ty, 0); constant(mut c_out, 1, false); c_out.push_bytes([0x47, 0x0d, 0])
+        get(mut c_out, 1); field(mut c_out, sess_ty, 1); constant(mut c_out, exp.export_id.to_u64(), false); c_out.push_bytes([0x47, 0x0d, 0])
+        // Consume session, decrement $g_live_conts, clear head
+        get(mut c_out, 1); constant(mut c_out, 0, false); field_set(mut c_out, sess_ty, 0)
+        global_get(mut c_out, p.g_live_conts); c_out.push_bytes([0x41, 1, 0x6b]); global_set(mut c_out, p.g_live_conts)
+        // ctx = $ContCtx(3 CANCELLING, sess.head, 0, 0, null)
+        constant(mut c_out, 3, false)
+        get(mut c_out, 1); field(mut c_out, sess_ty, 3)
+        constant(mut c_out, 0, false)
+        constant(mut c_out, 0, true)
+        c_out.push_bytes([0xd0, 0x6d])
+        gc(mut c_out, 0, ctx_ty)
+        set(mut c_out, 2)
+        get(mut c_out, 1); c_out.push_u8(0xd0); binfmt.push_sleb128(mut c_out, cf_ty.to_i64()); field_set(mut c_out, sess_ty, 3)
+        // Save & install $g_active_ctx
+        global_get(mut c_out, p.g_active_ctx); set(mut c_out, 3)
+        get(mut c_out, 2); global_set(mut c_out, p.g_active_ctx)
+        // Call `<name>_body(ctx, default_params...)` to run cancel unwind (`defer`/`errdefer`/`linear`)
+        get(mut c_out, 2)
+        for param in f.params { default_value(mut c_out, m, p, param.ty)? }
+        c_out.push_u8(0x10)
+        index(mut c_out, exp.fn_id)
+        c_out.push_u8(0x1a) // drop default return value
+        // Restore $g_active_ctx
+        get(mut c_out, 3); global_set(mut c_out, p.g_active_ctx)
+        constant(mut c_out, 0, false)
+        c_out.push_bytes([0x0f, 0x0b])
+        // Invalid/stale/wrong-export returns -1
+        constant(mut c_out, (-1i64).to_u64(), false)
+        c_out.push_u8(0x0b)
+        blob(mut code, c_out.view())
+    }
+}

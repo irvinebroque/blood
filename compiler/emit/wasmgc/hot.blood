@@ -1,0 +1,260 @@
+namespace blood.wasmgc
+
+// GC-native persistent box lowering for `std.hot.*`.
+// Stores boxed values in a module-global WasmGC handle table (`$HotTable`)
+// with generation ABA checking, runtime type tags, and `FREE / IDLE / TAKEN`
+// state tracking — zero linear memory, zero `mmap`, zero raw pointers.
+priv const HOT_INITIAL_CAP: u64 = 16
+priv const HOT_MAX_CAP: u64 = 65535
+
+priv fn emit_hot_types(mut types: binfmt.ByteSink, p: Plan) {
+    // hot_slot: (struct (mut i32 state) (mut i64 gen) (mut i32 type_tag) (mut eqref val))
+    types.push_bytes([0x5f, 4, 0x7f, 1, 0x7e, 1, 0x7f, 1, 0x6d, 1])
+    // hot_table: (array (mut (ref null hot_slot)))
+    types.push_bytes([0x5e, 0x63])
+    binfmt.push_sleb128(mut types, p.heaps.hot_slot.to_i64())
+    types.push_u8(1)
+}
+
+priv fn hot_type_tag(m: compiler.BirModule, ty: u32) -> u64 {
+    canonical_bir_ty(m, ty).to_u64() + 1
+}
+
+priv fn hot_enum_variant_idx(m: compiler.BirModule, enum_ty: u32, vname: str) -> (u32, u32) fails { compiler.BodyGap } {
+    let .Enum { def } = m.types[base_type(m, enum_ty)] else {
+        fail compiler.BodyGap { reason: "expected enum return in std.hot" }
+    }
+    for e in m.enums {
+        if e.def != def { continue }
+        for vi in 0..e.variants.len() {
+            if e.variants[vi].name == vname { return (def, vi.to_u32()) }
+        }
+    }
+    fail compiler.BodyGap { reason: "missing variant $vname in std.hot enum" }
+}
+
+priv fn emit_hot_enum_val(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, enum_ty: u32, vname: str, payload_local: Option<u64>) fails { compiler.BodyGap } {
+    let (def, vidx) = hot_enum_variant_idx(m, enum_ty, vname)?
+    let id = shape_index(p, def)?
+    let shape = p.shapes.values_view()[id]
+    let start = variant_offset(p, def, vidx)? - 1
+    constant(mut out, vidx.to_u64(), false)
+    for k in 0..shape.fields.len() {
+        if payload_local is .Some(loc) && k == start {
+            get(mut out, loc)
+        } else {
+            default_value(mut out, m, p, shape.fields[k])?
+        }
+    }
+    gc(mut out, 0, id)
+}
+
+priv fn emit_box_payload(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, payload_ty: u32, val_local: u64) fails { compiler.BodyGap } {
+    get(mut out, val_local)
+    if value_type(m, payload_ty)? != 0x6d {
+        gc(mut out, 0, mut_cell_type_id(m, p, payload_ty)?)
+    }
+}
+
+priv fn emit_unbox_payload(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, payload_ty: u32, eq_local: u64) fails { compiler.BodyGap } {
+    get(mut out, eq_local)
+    if value_type(m, payload_ty)? != 0x6d {
+        let cell_ty = mut_cell_type_id(m, p, payload_ty)?
+        cast_ref(mut out, cell_ty)
+        field(mut out, cell_ty, 0)
+    } else if m.types[base_type(m, payload_ty)] is .Struct || m.types[base_type(m, payload_ty)] is .Enum || m.types[base_type(m, payload_ty)] is .Tuple {
+        cast_ref(mut out, record_index(m, p, payload_ty)?)
+    }
+}
+
+priv fn hot_op_body(m: compiler.BirModule, p: Plan, f: compiler.BirFunction, kind: HotOpKind) -> binfmt.ByteSink fails { compiler.BodyGap } {
+    let out = binfmt.ByteSink.new()
+    let payload_ty = hot_payload_ty(m, kind, f) ?? fail compiler.BodyGap { reason: "unknown std.hot payload type" }
+    let tag = hot_type_tag(m, payload_ty)
+    let slot_ty = p.heaps.hot_slot
+    let tbl_ty = p.heaps.hot_table
+    match kind {
+        .BoxNew | .TryBoxNew => {
+            let is_try = kind is .TryBoxNew
+            // Locals: 1:idx(i32), 2:len(i32), 3:gen(i64), 4:tbl, 5:new_tbl, 6:slot, 7:handle(i64)
+            index(mut out, 5)
+            out.push_bytes([2, 0x7f, 1, 0x7e, 2, 0x63])
+            binfmt.push_sleb128(mut out, tbl_ty.to_i64())
+            out.push_bytes([1, 0x63])
+            binfmt.push_sleb128(mut out, slot_ty.to_i64())
+            out.push_bytes([1, 0x7e])
+            // Ensure table exists
+            global_get(mut out, p.g_hot_table)
+            tee(mut out, 4)
+            out.push_bytes([0xd1, 0x04, 0x40])
+            constant(mut out, HOT_INITIAL_CAP, false)
+            gc(mut out, 7, tbl_ty)
+            tee(mut out, 4)
+            global_set(mut out, p.g_hot_table)
+            out.push_u8(0x0b)
+            // len = array.len(tbl)
+            get(mut out, 4)
+            out.push_bytes([0xfb, 15])
+            set(mut out, 2)
+            // Scan for free slot
+            out.push_bytes([0x02, 0x40, 0x03, 0x40])
+            get(mut out, 1); get(mut out, 2); out.push_bytes([0x4f, 0x0d, 1])
+            get(mut out, 4); get(mut out, 1); gc(mut out, 11, tbl_ty)
+            tee(mut out, 6); out.push_bytes([0xd1, 0x0d, 1])
+            get(mut out, 6); field(mut out, slot_ty, 0); out.push_bytes([0x45, 0x0d, 1])
+            get(mut out, 1); out.push_bytes([0x41, 1, 0x6a]); set(mut out, 1)
+            out.push_bytes([0x0c, 0, 0x0b, 0x0b])
+            // If idx == len: grow table
+            get(mut out, 1); get(mut out, 2); out.push_bytes([0x46, 0x04, 0x40])
+            get(mut out, 2); constant(mut out, HOT_MAX_CAP, false); out.push_bytes([0x4f, 0x04, 0x40])
+            if is_try {
+                emit_hot_enum_val(mut out, m, p, f.return_type, "Err", .Some(0))?
+                out.push_u8(0x0f)
+            } else {
+                out.push_u8(0x00)
+            }
+            out.push_u8(0x0b)
+            get(mut out, 2); constant(mut out, 2, false); out.push_u8(0x6c)
+            tee(mut out, 2); constant(mut out, HOT_MAX_CAP, false); out.push_bytes([0x4b, 0x04, 0x40])
+            constant(mut out, HOT_MAX_CAP, false); set(mut out, 2); out.push_u8(0x0b)
+            get(mut out, 2); gc(mut out, 7, tbl_ty); set(mut out, 5)
+            get(mut out, 5); constant(mut out, 0, false); get(mut out, 4); constant(mut out, 0, false); get(mut out, 1)
+            gc(mut out, 17, tbl_ty); index(mut out, tbl_ty)
+            get(mut out, 5); tee(mut out, 4); global_set(mut out, p.g_hot_table)
+            out.push_u8(0x0b)
+            // Allocate non-zero generation
+            global_get(mut out, p.g_hot_gen); constant(mut out, 1, true); out.push_u8(0x7c)
+            tee(mut out, 3); out.push_bytes([0x50, 0x04, 0x40])
+            constant(mut out, 1, true); set(mut out, 3); out.push_u8(0x0b)
+            get(mut out, 3); global_set(mut out, p.g_hot_gen)
+            // Populate slot
+            get(mut out, 4); get(mut out, 1); gc(mut out, 11, tbl_ty)
+            tee(mut out, 6); out.push_bytes([0xd1, 0x04, 0x40])
+            constant(mut out, 1, false)
+            get(mut out, 3)
+            constant(mut out, tag, false)
+            emit_box_payload(mut out, m, p, payload_ty, 0)?
+            gc(mut out, 0, slot_ty)
+            set(mut out, 6)
+            get(mut out, 4); get(mut out, 1); get(mut out, 6); gc(mut out, 14, tbl_ty)
+            out.push_u8(0x05)
+            get(mut out, 6); constant(mut out, 1, false); field_set(mut out, slot_ty, 0)
+            get(mut out, 6); get(mut out, 3); field_set(mut out, slot_ty, 1)
+            get(mut out, 6); constant(mut out, tag, false); field_set(mut out, slot_ty, 2)
+            get(mut out, 6); emit_box_payload(mut out, m, p, payload_ty, 0)?; field_set(mut out, slot_ty, 3)
+            out.push_u8(0x0b)
+            // Build handle = (gen << 16) | (idx + 1)
+            get(mut out, 3); constant(mut out, 16, true); out.push_u8(0x86)
+            get(mut out, 1); out.push_bytes([0x41, 1, 0x6a, 0xad, 0x84])
+            if is_try {
+                set(mut out, 7)
+                emit_hot_enum_val(mut out, m, p, f.return_type, "Ok", .Some(7))?
+            }
+        }
+        .BoxTake | .TryBoxTake | .TryBoxClaim | .BoxIntoInner | .TryBoxIntoInner => {
+            let is_destroy = kind is .BoxIntoInner || kind is .TryBoxIntoInner
+            let is_try = kind is .TryBoxTake || kind is .TryBoxClaim || kind is .TryBoxIntoInner
+            // Locals: 1:idx(i32), 2:gen(i64), 3:tbl, 4:slot, 5:val_eq(eqref), [6:unboxed(payload_ty)]
+            index(mut out, if is_try { 6u64 } else { 5u64 })
+            out.push_bytes([1, 0x7f, 1, 0x7e, 1, 0x63])
+            binfmt.push_sleb128(mut out, tbl_ty.to_i64())
+            out.push_bytes([1, 0x63])
+            binfmt.push_sleb128(mut out, slot_ty.to_i64())
+            out.push_bytes([1, 0x6d])
+            if is_try {
+                out.push_u8(1)
+                write_type(mut out, m, p, payload_ty)?
+            }
+            out.push_bytes([0x02, 0x40])
+            // Validate slot_num != 0, gen != 0, table non-null, in bounds, slot non-null, gen/tag match, state != 0
+            get(mut out, 0); out.push_u8(0xa7); constant(mut out, 0xffff, false); out.push_u8(0x71)
+            tee(mut out, 1); out.push_bytes([0x45, 0x0d, 0])
+            get(mut out, 1); out.push_bytes([0x41, 1, 0x6b]); set(mut out, 1)
+            get(mut out, 0); constant(mut out, 16, true); out.push_u8(0x88)
+            tee(mut out, 2); out.push_bytes([0x50, 0x0d, 0])
+            global_get(mut out, p.g_hot_table); tee(mut out, 3); out.push_bytes([0xd1, 0x0d, 0])
+            get(mut out, 1); get(mut out, 3); out.push_bytes([0xfb, 15, 0x4f, 0x0d, 0])
+            get(mut out, 3); get(mut out, 1); gc(mut out, 11, tbl_ty)
+            tee(mut out, 4); out.push_bytes([0xd1, 0x0d, 0])
+            get(mut out, 4); field(mut out, slot_ty, 1); get(mut out, 2); out.push_bytes([0x52, 0x0d, 0])
+            get(mut out, 4); field(mut out, slot_ty, 2); constant(mut out, tag, false); out.push_bytes([0x47, 0x0d, 0])
+            get(mut out, 4); field(mut out, slot_ty, 0); out.push_bytes([0x45, 0x0d, 0])
+            // Check busy (state == 2)
+            get(mut out, 4); field(mut out, slot_ty, 0); constant(mut out, 2, false); out.push_bytes([0x46, 0x04, 0x40])
+            match kind {
+                .TryBoxClaim => { emit_hot_enum_val(mut out, m, p, f.return_type, "Busy", .None)?; out.push_u8(0x0f) }
+                .TryBoxTake | .TryBoxIntoInner => { emit_hot_enum_val(mut out, m, p, f.return_type, "None", .None)?; out.push_u8(0x0f) }
+                _ => out.push_u8(0x00)
+            }
+            out.push_u8(0x0b)
+            // Extract value and clear slot reference
+            get(mut out, 4); field(mut out, slot_ty, 3); set(mut out, 5)
+            get(mut out, 4); out.push_bytes([0xd0, 0x6d]); field_set(mut out, slot_ty, 3)
+            if is_destroy {
+                get(mut out, 4); constant(mut out, 0, false); field_set(mut out, slot_ty, 0)
+                get(mut out, 4); get(mut out, 2); constant(mut out, 1, true); out.push_u8(0x7c); field_set(mut out, slot_ty, 1)
+                get(mut out, 4); constant(mut out, 0, false); field_set(mut out, slot_ty, 2)
+            } else {
+                get(mut out, 4); constant(mut out, 2, false); field_set(mut out, slot_ty, 0)
+            }
+            emit_unbox_payload(mut out, m, p, payload_ty, 5)?
+            match kind {
+                .TryBoxTake | .TryBoxIntoInner => {
+                    set(mut out, 6)
+                    emit_hot_enum_val(mut out, m, p, f.return_type, "Some", .Some(6))?
+                }
+                .TryBoxClaim => {
+                    set(mut out, 6)
+                    emit_hot_enum_val(mut out, m, p, f.return_type, "Claimed", .Some(6))?
+                }
+                _ => ()
+            }
+            out.push_bytes([0x0f, 0x0b])
+            // Invalid path
+            match kind {
+                .TryBoxClaim => emit_hot_enum_val(mut out, m, p, f.return_type, "Invalid", .None)?
+                .TryBoxTake | .TryBoxIntoInner => emit_hot_enum_val(mut out, m, p, f.return_type, "None", .None)?
+                _ => out.push_u8(0x00)
+            }
+        }
+        .BoxPut | .TryBoxPut => {
+            let is_try = kind is .TryBoxPut
+            // Params: 0:raw(u64), 1:value(T). Locals: 2:idx(i32), 3:gen(i64), 4:tbl, 5:slot
+            index(mut out, 4)
+            out.push_bytes([1, 0x7f, 1, 0x7e, 1, 0x63])
+            binfmt.push_sleb128(mut out, tbl_ty.to_i64())
+            out.push_bytes([1, 0x63])
+            binfmt.push_sleb128(mut out, slot_ty.to_i64())
+            out.push_bytes([0x02, 0x40])
+            get(mut out, 0); out.push_u8(0xa7); constant(mut out, 0xffff, false); out.push_u8(0x71)
+            tee(mut out, 2); out.push_bytes([0x45, 0x0d, 0])
+            get(mut out, 2); out.push_bytes([0x41, 1, 0x6b]); set(mut out, 2)
+            get(mut out, 0); constant(mut out, 16, true); out.push_u8(0x88)
+            tee(mut out, 3); out.push_bytes([0x50, 0x0d, 0])
+            global_get(mut out, p.g_hot_table); tee(mut out, 4); out.push_bytes([0xd1, 0x0d, 0])
+            get(mut out, 2); get(mut out, 4); out.push_bytes([0xfb, 15, 0x4f, 0x0d, 0])
+            get(mut out, 4); get(mut out, 2); gc(mut out, 11, tbl_ty)
+            tee(mut out, 5); out.push_bytes([0xd1, 0x0d, 0])
+            get(mut out, 5); field(mut out, slot_ty, 1); get(mut out, 3); out.push_bytes([0x52, 0x0d, 0])
+            get(mut out, 5); field(mut out, slot_ty, 2); constant(mut out, tag, false); out.push_bytes([0x47, 0x0d, 0])
+            get(mut out, 5); field(mut out, slot_ty, 0); constant(mut out, 2, false); out.push_bytes([0x47, 0x0d, 0])
+            // Store value and transition TAKEN -> IDLE
+            get(mut out, 5); emit_box_payload(mut out, m, p, payload_ty, 1)?; field_set(mut out, slot_ty, 3)
+            get(mut out, 5); constant(mut out, 1, false); field_set(mut out, slot_ty, 0)
+            if is_try {
+                emit_hot_enum_val(mut out, m, p, f.return_type, "None", .None)?
+            } else {
+                constant(mut out, 0, false)
+            }
+            out.push_bytes([0x0f, 0x0b])
+            // Invalid path
+            if is_try {
+                emit_hot_enum_val(mut out, m, p, f.return_type, "Some", .Some(1))?
+            } else {
+                out.push_u8(0x00)
+            }
+        }
+    }
+    out.push_u8(0x0b)
+    out
+}

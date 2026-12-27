@@ -50,16 +50,34 @@ priv fn jump(mut out: binfmt.ByteSink, pc: u64, back: Vec<u64>, from: u64, to: u
     if conditional { out.push_u8(0x0b) }
 }
 
-priv fn terminate(mut out: binfmt.ByteSink, p: Plan, term: compiler.BirTerminator, back: Vec<u64>, i: u64, updates: Vec<u32>) fails { compiler.BodyGap } {
+priv fn emit_zero_return(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, updates: Vec<u32>) fails { compiler.BodyGap } {
+    default_value(mut out, m, p, f.return_type)?
+    for slot in updates {
+        default_value(mut out, m, p, f.slots[slot.to_u64()].ty)?
+    }
+    out.push_u8(0x0f)
+}
+
+priv fn terminate(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, term: compiler.BirTerminator, back: Vec<u64>, i: u64, updates: Vec<u32>) fails { compiler.BodyGap } {
     let pc = p.locals.pc
     match term {
         .Return { value, .. } => {
             get(mut out, reg(p, value))
-            for slot in updates { get(mut out, slot_id(p, slot)) }
+            for slot in updates { load_slot_value(mut out, m, p, f, slot)? }
             out.push_u8(0x0f)
         }
         .Trap => out.push_u8(0)
-        .Interrupt => fail compiler.BodyGap { reason: "interrupt" }
+        .Interrupt => {
+            if !p.cont.suspending_defs.contains(f.def) {
+                fail compiler.BodyGap { reason: "interrupt in non-suspending function" }
+            }
+            // Mark $ctx.mode = 4 (INTERRUPTED) and unwind with default values.
+            get(mut out, 0)
+            cast_ref(mut out, p.heaps.cont_ctx)
+            constant(mut out, 4, false)
+            field_set(mut out, p.heaps.cont_ctx, 0)
+            emit_zero_return(mut out, m, p, f, updates)?
+        }
         .Jump { target } => jump(mut out, pc, back, i, target.to_u64(), false)
         .Branch { cond, then_bb, else_bb, .. } => {
             get(mut out, reg(p, cond))

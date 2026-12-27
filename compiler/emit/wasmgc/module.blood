@@ -19,6 +19,18 @@ pub fn compile(prog: blood.query.ClosedBundle, native: blood.emit.NativeLinkSpec
     }
     let roots = Set.new<u32>()
     let indices = blood.link.hash_rows(linked.row_hashes)
+    // Extract canonical qualified names for monomorphized `std.hot.*` units so
+    // GC-native persistent box lowering works without linear memory or `mmap`.
+    let hot_defs = Map.new<u32, HotOpKind>()
+    for u in prog.units {
+        if u.unit.symbol is .Some(.Public { qualified, .. }) {
+            if hot_op_kind_name(qualified) is .Some(hk) {
+                if indices.get_cloned(u.unit.id) is .Some(def) {
+                    hot_defs.insert(def, hk)
+                }
+            }
+        }
+    }
     let entries: Vec<u64> = []
     match prog.entry {
         .Main { entry_unit, .. } => entries.push(entry_unit)
@@ -38,10 +50,10 @@ pub fn compile(prog: blood.query.ClosedBundle, native: blood.emit.NativeLinkSpec
         if flag != "--allow-undefined" { fail compiler.BodyGap { reason: "unsupported linker option $flag" } }
     }
     let entry: Option<str> = match prog.entry { .Main { name, .. } => .Some(name.clone()), _ => .None }
-    encode(linked.wire.module, roots, native.inputs.ld_flags.contains("--allow-undefined"), entry)?
+    encode(linked.wire.module, roots, hot_defs, native.inputs.ld_flags.contains("--allow-undefined"), entry)?
 }
 
-priv fn reachable(m: compiler.BirModule, roots: Set<u32>) -> Vec<u64> fails { compiler.BodyGap } {
+priv fn reachable(m: compiler.BirModule, roots: Set<u32>, hot_defs: Map<u32, HotOpKind>) -> Vec<u64> fails { compiler.BodyGap } {
     let indices = Map.new<u32, u64>()
     let work: Vec<u64> = []
     let compare = text_compare_def(m)
@@ -65,7 +77,9 @@ priv fn reachable(m: compiler.BirModule, roots: Set<u32>) -> Vec<u64> fails { co
         let i = work.pop() ?? break
         if !seen.insert(i) { continue }
         rows.push(i)
-        if compare is .Some(def) && m.functions[i].def == def { continue }
+        let def = m.functions[i].def
+        if compare is .Some(cdef) && def == cdef { continue }
+        if hot_op_kind_for(m, hot_defs, def) is .Some(_) { continue }
         for b in m.functions[i].function.blocks {
             for ins in b.insts {
                 let callee = match ins.op {
@@ -80,28 +94,93 @@ priv fn reachable(m: compiler.BirModule, roots: Set<u32>) -> Vec<u64> fails { co
     rows
 }
 
-priv fn encode(m: compiler.BirModule, roots: Set<u32>, allow_imports: bool, entry: Option<str>) -> Vec<u8> fails { compiler.BodyGap } {
-    let rows = reachable(m, roots)?
-    let p = discover(m, rows)?
+priv fn count_heap_rectypes(p: Plan) -> u64 {
+    let n = 0u64
+    if !p.shapes.is_empty() { n += 1 }
+    if p.heaps.has_i64 { n += 2 }
+    if p.heaps.has_byte { n += 1 } // 4-type rec group ($ByteArr, $Bytes, $RoBytes, $RwBytes)
+    if p.heaps.has_ref { n += 2 }
+    if p.heaps.has_i32 { n += 2 }
+    if p.heaps.has_i16 { n += 2 }
+    if p.heaps.has_f32 { n += 2 }
+    if p.heaps.has_f64 { n += 2 }
+    n += p.heaps.mut_cells.len()
+    if p.heaps.has_hot { n += 2 }
+    if p.heaps.has_cont { n += 1 }
+    n
+}
+
+priv fn emit_globals(p: Plan) -> binfmt.ByteSink {
+    let out = binfmt.ByteSink.new()
+    index(mut out, p.global_count)
+    if p.heaps.has_hot {
+        // g_hot_table: (mut (ref null $hot_table)) = (ref.null $hot_table)
+        out.push_u8(0x63)
+        binfmt.push_sleb128(mut out, p.heaps.hot_table.to_i64())
+        out.push_bytes([1, 0xd0])
+        binfmt.push_sleb128(mut out, p.heaps.hot_table.to_i64())
+        out.push_u8(0x0b)
+        // g_hot_gen: (mut i64) = (i64.const 0)
+        out.push_bytes([0x7e, 1, 0x42, 0, 0x0b])
+    }
+    if p.heaps.has_cont {
+        // g_active_ctx: (mut (ref null $cont_ctx)) = (ref.null $cont_ctx)
+        out.push_u8(0x63)
+        binfmt.push_sleb128(mut out, p.heaps.cont_ctx.to_i64())
+        out.push_bytes([1, 0xd0])
+        binfmt.push_sleb128(mut out, p.heaps.cont_ctx.to_i64())
+        out.push_u8(0x0b)
+        // g_live_conts: (mut i32) = (i32.const 0)
+        out.push_bytes([0x7f, 1, 0x41, 0, 0x0b])
+    }
+    out
+}
+
+priv fn encode(m: compiler.BirModule, roots: Set<u32>, hot_defs: Map<u32, HotOpKind>, allow_imports: bool, entry: Option<str>) -> Vec<u8> fails { compiler.BodyGap } {
+    let rows = reachable(m, roots, hot_defs)?
+    let p = discover(m, rows, hot_defs)?
     for i in rows {
         if !roots.contains(m.functions[i].def) { continue }
         let f = m.functions[i].function
         if f.export_name is .None && !owned_packet(m, f) {
             fail compiler.BodyGap { reason: "a named WasmGC entry requires ([u8]) -> buf<u8>" }
         }
-        if packet_export(m, f) || owned_packet(m, f) { p.packets = true }
+        if packet_export(m, f) || owned_packet(m, f) || uses_byte_boundary(m, f) {
+            p.packets = true
+            p.heaps.has_byte = true
+        }
     }
+    plan_continuations(m, rows, roots, entry, mut p)?
+    layout_heaps(mut p)
+    resolve_cont_site_types(mut p)
+    assign_copy_indices(mut p, p.imports.len() + rows.len())
+    // Allocate global indices when hot boxes or continuations are active.
+    let g_next = 0u64
+    if p.heaps.has_hot {
+        p.g_hot_table = g_next
+        p.g_hot_gen = g_next + 1
+        g_next += 2
+    }
+    if p.heaps.has_cont {
+        p.g_active_ctx = g_next
+        p.g_live_conts = g_next + 1
+        g_next += 2
+    }
+    p.global_count = g_next
+
     let helpers = if p.packets { packet_names().len() } else { 0u64 }
+    let cont_helpers = if p.cont.active { cont_helper_names().len() } else { 0u64 }
+    let cont_wrappers = p.cont.resumable_exports.len() * 3
     if !allow_imports && !p.imports.is_empty() { fail compiler.BodyGap { reason: "imports require --allow-undefined" } }
     let types = binfmt.ByteSink.new()
     let imports = binfmt.ByteSink.new()
     let funcs = binfmt.ByteSink.new()
     let exports = binfmt.ByteSink.new()
     let code = binfmt.ByteSink.new()
-    let heap_count = p.shapes.len() + (if p.narrow_words { 8u64 } else if p.references { 6u64 } else if p.sequences { 4u64 } else { 0u64 })
-    // One recursive group lets nominal types refer to later definitions or themselves.
-    let groups = if p.shapes.is_empty() { 0u64 } else { 1u64 }
-    index(mut types, groups + heap_count - p.shapes.len() + p.imports.len() + rows.len() + helpers + p.copies.len())
+    let heap_count = p.heaps.total
+    let heap_rectypes = count_heap_rectypes(p)
+    let extra_fns = p.copies.len() + helpers + cont_helpers + cont_wrappers
+    index(mut types, heap_rectypes + p.imports.len() + rows.len() + extra_fns)
     if !p.shapes.is_empty() {
         types.push_u8(0x4e)
         index(mut types, p.shapes.len())
@@ -111,17 +190,30 @@ priv fn encode(m: compiler.BirModule, roots: Set<u32>, allow_imports: bool, entr
         let tag = !shape.starts.is_empty()
         index(mut types, shape.fields.len() + (if tag { 1u64 } else { 0u64 }))
         if tag { types.push_bytes([0x7f, 0]) }
-        for ty in shape.fields {
-            write_type(mut types, m, p, ty)?
+        for fi in 0..shape.fields.len() {
+            if shape.boxed_fields.contains(fi) {
+                types.push_u8(0x6d)
+            } else {
+                write_type(mut types, m, p, shape.fields[fi])?
+            }
             types.push_u8(if shape.cell { 1 } else { 0 })
         }
     }
-    if p.sequences {
-        sequence_type(mut types, p.shapes.len(), 0x7e)
-        sequence_type(mut types, p.shapes.len() + 2, 0x78)
-        if p.references || p.narrow_words { sequence_type(mut types, p.shapes.len() + 4, 0x6d) }
-        if p.narrow_words { sequence_type(mut types, p.shapes.len() + 6, 0x7f) }
+    if p.heaps.has_i64 { sequence_type(mut types, p.heaps.i64_arr, 0x7e) }
+    if p.heaps.has_byte { byte_sequence_types(mut types, p.heaps.byte_arr) }
+    if p.heaps.has_ref { sequence_type(mut types, p.heaps.ref_arr, 0x6d) }
+    if p.heaps.has_i32 { sequence_type(mut types, p.heaps.i32_arr, 0x7f) }
+    if p.heaps.has_i16 { sequence_type(mut types, p.heaps.i16_arr, 0x77) }
+    if p.heaps.has_f32 { sequence_type(mut types, p.heaps.f32_arr, 0x7d) }
+    if p.heaps.has_f64 { sequence_type(mut types, p.heaps.f64_arr, 0x7c) }
+    for ct in p.heaps.mut_cells.keys_view() {
+        types.push_bytes([0x5f, 1])
+        write_type(mut types, m, p, ct)?
+        types.push_u8(1) // mutable field
     }
+    if p.heaps.has_hot { emit_hot_types(mut types, p) }
+    if p.heaps.has_cont { emit_cont_types(mut types, m, p)? }
+
     index(mut imports, p.imports.len())
     for i in 0..p.imports.len() {
         let sig = p.imports.values_view()[i]
@@ -132,33 +224,50 @@ priv fn encode(m: compiler.BirModule, roots: Set<u32>, allow_imports: bool, entr
         imports.push_u8(0)
         index(mut imports, heap_count + i)
     }
-    index(mut funcs, rows.len() + helpers + p.copies.len())
-    index(mut exports, roots.len() + helpers)
-    index(mut code, rows.len() + helpers + p.copies.len())
+    let direct_exports = roots.len() - p.cont.resumable_exports.len()
+    index(mut funcs, rows.len() + extra_fns)
+    index(mut exports, direct_exports + helpers + cont_helpers + cont_wrappers)
+    index(mut code, rows.len() + extra_fns)
     let names = Set.new<str>()
     let compare = text_compare_def(m)
     for i in 0..rows.len() {
         let row = m.functions[rows[i]]
         let f = row.function
         let exported = roots.contains(row.def)
+        let is_susp = p.cont.suspending_defs.contains(row.def)
+        let resumable_export = exported && is_susp
         let owned = exported && owned_packet(m, f)
         let packet = owned || (exported && packet_export(m, f))
         let id = p.imports.len() + i
         types.push_u8(0x60)
-        index(mut types, f.params.len())
-        for param in f.params {
-            if param.convention is .Inout && !packet {
-                let ty = m.types[param.ty.to_u64()]
-                if exported || (!(ty is .Slice) && !writeback(m, param.ty)) { fail compiler.BodyGap { reason: "unsupported mutable parameter" } }
-            }
-            parameter(mut types, m, p, param.ty, exported && !packet)?
+        index(mut types, (if is_susp { 1u64 } else { 0u64 }) + f.params.len())
+        if is_susp {
+            types.push_u8(0x63)
+            binfmt.push_sleb128(mut types, p.heaps.cont_ctx.to_i64())
         }
-        let updates = writebacks(m, f)
+        for param in f.params {
+            if param.convention is .Inout && !packet && !is_boxed_param(p, row.def, param.slot) {
+                let ty = m.types[base_type(m, param.ty)]
+                if exported {
+                    if !is_boundary_byte_ty(m, param.ty) {
+                        fail compiler.BodyGap { reason: "unsupported mutable export parameter" }
+                    }
+                } else if !(ty is .Slice) && !writeback(m, param.ty) {
+                    fail compiler.BodyGap { reason: "unsupported mutable parameter" }
+                }
+            }
+            if is_boxed_param(p, row.def, param.slot) {
+                types.push_u8(0x6d)
+            } else {
+                parameter(mut types, m, p, param.ty, exported && !packet)?
+            }
+        }
+        let updates = writebacks_for(m, p, row.def, f)
         index(mut types, 1 + updates.len())
         parameter(mut types, m, p, f.return_type, exported && !owned)?
         for slot in updates { write_type(mut types, m, p, f.slots[slot.to_u64()].ty)? }
         index(mut funcs, heap_count + id)
-        if exported {
+        if exported && !resumable_export {
             let name = f.export_name ?? (entry ?? fail compiler.BodyGap { reason: "expected @export" })
             if !names.insert(name.clone()) { fail compiler.BodyGap { reason: "duplicate export $name" } }
             blob(mut exports, name)
@@ -170,26 +279,52 @@ priv fn encode(m: compiler.BirModule, roots: Set<u32>, allow_imports: bool, entr
             blob(mut code, direct.view())
             continue
         }
-        let body = function_body(m, mut p, f, updates) catch {
-            compiler.BodyGap { reason } => {
-                for n in m.names {
-                    if n.def == row.def { fail compiler.BodyGap { reason: "${n.name}: $reason" } }
+        if p.hot_ops.get_cloned(row.def) is .Some(hk) {
+            let hbody = hot_op_body(m, p, f, hk)?
+            blob(mut code, hbody.view())
+            continue
+        }
+        let body = if is_susp {
+            let spec = p.cont.fn_specs.get_cloned(row.def) ?? fail compiler.BodyGap { reason: "missing continuation spec" }
+            suspending_function_body(m, mut p, f, updates, spec) catch {
+                compiler.BodyGap { reason } => {
+                    for n in m.names {
+                        if n.def == row.def { fail compiler.BodyGap { reason: "${n.name}: $reason" } }
+                    }
+                    fail compiler.BodyGap { reason }
                 }
-                fail compiler.BodyGap { reason }
+            }
+        } else {
+            function_body(m, mut p, f, updates, exported) catch {
+                compiler.BodyGap { reason } => {
+                    for n in m.names {
+                        if n.def == row.def { fail compiler.BodyGap { reason: "${n.name}: $reason" } }
+                    }
+                    fail compiler.BodyGap { reason }
+                }
             }
         }
         blob(mut code, body.view())
     }
     copy_helpers(mut types, mut funcs, mut code, m, p, heap_count)?
     if p.packets {
-        packet_helpers(mut types, mut funcs, mut exports, mut code, names, p.imports.len() + rows.len() + p.copies.len(), heap_count, p.shapes.len() + 2)?
+        packet_helpers(mut types, mut funcs, mut exports, mut code, names, p.imports.len() + rows.len() + p.copies.len(), heap_count, p)?
+    }
+    if p.cont.active {
+        let ch_first = p.imports.len() + rows.len() + p.copies.len() + helpers
+        emit_cont_helpers(mut types, mut funcs, mut exports, mut code, names, ch_first, heap_count, p)?
+        emit_cont_wrappers(mut types, mut funcs, mut exports, mut code, mut names, ch_first + cont_helpers, heap_count, m, p)?
     }
     let out = binfmt.ByteSink.new()
     out.push_bytes([0, 97, 115, 109, 1, 0, 0, 0])
     section(mut out, 1, types)
     if !p.imports.is_empty() { section(mut out, 2, imports) }
     section(mut out, 3, funcs)
+    if p.global_count > 0 { section(mut out, 6, emit_globals(p)) }
     section(mut out, 7, exports)
+    // Section 12 (DataCount) MUST precede Section 10 (Code) when `array.new_data` is emitted.
+    if !p.data.bytes.is_empty() { section(mut out, 12, data_count_section()) }
     section(mut out, 10, code)
+    if !p.data.bytes.is_empty() { section(mut out, 11, data_pool_section(p.data)) }
     out.into_vec()
 }

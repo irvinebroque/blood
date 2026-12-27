@@ -1,0 +1,52 @@
+namespace blood.wasmgc
+
+// Passive data segment pool for arbitrary-length string literals and scalar
+// constant arrays. Every constant > 4 elements lives once in passive segment 0
+// and materializes via `array.new_data` in O(1) instructions with zero linear memory.
+priv struct DataPool {
+    priv bytes: Vec<u8> = []
+    priv dedup: Map<str, u64> = Map.new()
+}
+
+priv fn data_pool_add_str(mut pool: DataPool, text: str) -> u64 {
+    if text.len() <= 256 {
+        if pool.dedup.get_cloned(text) is .Some(off) { return off }
+    }
+    let off = pool.bytes.len()
+    for i in 0..text.len() { pool.bytes.push(text.byte(i)) }
+    if text.len() <= 256 { pool.dedup.insert(text.clone(), off) }
+    off
+}
+
+priv fn data_pool_add_bytes(mut pool: DataPool, items: [u8]) -> u64 {
+    let off = pool.bytes.len()
+    for b in items { pool.bytes.push(b) }
+    off
+}
+
+priv fn data_pool_push_le(mut pool: DataPool, bits: u64, width: u64) {
+    for k in 0..width {
+        pool.bytes.push(((bits >> (k * 8)) & 255u64).to_u8())
+    }
+}
+
+priv fn data_pool_section(pool: DataPool) -> binfmt.ByteSink {
+    let out = binfmt.ByteSink.new()
+    index(mut out, 1)
+    out.push_u8(1) // passive data segment
+    blob(mut out, pool.bytes.view_of())
+    out
+}
+
+priv fn data_count_section() -> binfmt.ByteSink {
+    let out = binfmt.ByteSink.new()
+    index(mut out, 1)
+    out
+}
+
+priv fn emit_array_from_data(mut out: binfmt.ByteSink, arr_ty: u64, byte_offset: u64, elem_count: u64) {
+    constant(mut out, byte_offset, false)
+    constant(mut out, elem_count, false)
+    gc(mut out, 9, arr_ty) // array.new_data $arr_ty $data_idx
+    index(mut out, 0)
+}

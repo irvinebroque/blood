@@ -172,14 +172,17 @@ test "is_windows reads only the OS and is_coff only the object format" {
     assert windows_only.is_windows() && !windows_only.is_coff()
 }
 
-test "each OS accepts its default C environment and no other, except musl on Linux" {
-    let envs: [ParsedEnv; 6] = [.Darwin, .Gnu, .Msvc, .Wasm, .Musl, .Android]
+test "each OS accepts its default C environment and no other, except musl on Linux and WasmGc on Unknown" {
+    let envs: [ParsedEnv; 7] = [.Darwin, .Gnu, .Msvc, .Wasm, .Musl, .Android, .WasmGc]
     for p in TARGET_PROFILES {
         for env in envs {
             let musl_linux = p.os is .Linux && env is .Musl
-            assert triple_env_matches(p.os, env) == (env == triple_default_env(p.os) || musl_linux)
+            let gc_wasm = p.os is .Unknown && env is .WasmGc
+            assert triple_env_matches(p.os, env) == (env == triple_default_env(p.os) || musl_linux || gc_wasm)
         }
     }
+    assert target_from_name_or_triple("wasmgc") == Option.Some(ParsedTarget { target: LlvmTarget.Wasm32Unknown, env: ParsedEnv.WasmGc })
+    assert target_from_name_or_triple("wasm32-unknown-wasmgc") == Option.Some(ParsedTarget { target: LlvmTarget.Wasm32Unknown, env: ParsedEnv.WasmGc })
 }
 
 test "the ten Apple arm64 rows share Darwin facts and state SDK, triple and floor once" {

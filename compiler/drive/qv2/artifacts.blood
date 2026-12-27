@@ -1323,7 +1323,7 @@ fn qv2_artifacts(
         let .Build { out, dev, emit_ir, emit_header, rt_prefix, .. } = env.cmd else { fail HostRefusal { text: "expected a build request" } }
         product.warnings = []
         if native_simulation_warning(link, env.request) is .Some(warning) { product.warnings.push(warning) }
-        if env.cmd is .Build { target: "wasmgc", .. } {
+        if env.cmd is .Build { target, .. } && blood.drive_core.target_is_wasmgc(target) {
             blood.drive_core.advance_span(mut prof, mut phase, .Close)
             let prog = try { cs.closed_with_link(root.product, link)? } catch {
                 why => fail HostRefusal { text: "${root.name}: ${qv2_query_fault_text(why)}" }

@@ -54,6 +54,86 @@ priv fn v_diagnostic_call(env: Env, s: State, callee: blood.Callee, args: Vec<CA
     fail reject(at, .UnsupportedType, [.Word { text: "a diagnostic site must come directly from `std.dbg_site()`; use `dbg(value)` or `std.test.expect(got, content)`" }])
 }
 
+/// Whether service row `row` in `sigs` declares at least one `@suspend` operation.
+priv fn v_service_row_may_suspend(sigs: blood.Sigs, row: u64) -> bool {
+    if row >= sigs.sig_count() { return false }
+    if sigs.sig_view(row).node is blood.SigNode.Service { ops, .. } {
+        return ops.any(|op| op.may_suspend)
+    }
+    false
+}
+
+/// Whether any service path in `needs` (resolved relative to `base_row`, or `std.u32.MAX` for root)
+/// declares a `@suspend` operation.
+priv fn v_needs_may_suspend(sigs: blood.Sigs, base_row: u32, needs: Vec<blood.SlotPath>) -> bool {
+    for np in needs {
+        if blood.row_from(sigs, base_row, np) is Option.Some(r) && v_service_row_may_suspend(sigs, r.to_u64()) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether call `(callee, evidence)` inside the current body should attach a canonical
+/// `Term.Fallible.interrupt` edge so cooperative cancellation runs `defer`/`errdefer` and
+/// linear teardown. Skips defer templates, inline block literals (`b.nested`), and `@inline`
+/// functions/callees spliced by `expand_cfg`.
+priv fn v_callee_may_suspend(env: Env, s: State, callee: blood.Callee, evidence: Vec<blood.EvidenceId>) -> bool {
+    if s.b.template is Option.Some || s.b.nested { return false }
+    if env.own.node is blood.SigNode.Fn { inline: true, .. } { return false }
+    let direct: bool = match callee {
+        .Op { slot, op } => {
+            let su = slot.to_u64()
+            if su < env.sigs.slot.len() {
+                let r = env.sigs.slot[su].to_u64()
+                if r < env.sigs.sig_count() && env.sigs.sig_view(r).node is blood.SigNode.Service { ops, .. } {
+                    op.to_u64() < ops.len() && ops[op.to_u64()].may_suspend
+                } else { false }
+            } else { false }
+        }
+        .Slot { slot } => {
+            let su = slot.to_u64()
+            if su < env.sigs.slot.len() {
+                let r = env.sigs.slot[su]
+                if r.to_u64() < env.sigs.sig_count() && env.sigs.sig_view(r.to_u64()).node is blood.SigNode.Fn { needs, inline, .. } {
+                    if inline { return false }
+                    v_needs_may_suspend(env.sigs, r, needs)
+                } else { false }
+            } else { false }
+        }
+        .Member { index } => {
+            let slot_opt: Option<u16> = try { sig_type_slot_ref(env.d, env.sigs, .Member { index })? } catch { blood.Unsupported { .. } => .None }
+            match slot_opt {
+                .Some(sl) if sl.to_u64() < env.sigs.slot.len() => {
+                    let r = env.sigs.slot[sl.to_u64()]
+                    if r.to_u64() < env.sigs.sig_count() && env.sigs.sig_view(r.to_u64()).node is blood.SigNode.Fn { needs, inline, .. } {
+                        if inline { return false }
+                        v_needs_may_suspend(env.sigs, r, needs)
+                    } else { false }
+                }
+                _ => false
+            }
+        }
+        .SelfRef => match env.own.node {
+            blood.SigNode.Fn { needs, inline: false, .. } => v_needs_may_suspend(env.sigs, std.u32.MAX, needs)
+            _ => false
+        }
+        .Local { .. } => return false
+    }
+    if direct { return true }
+    for ev_id in evidence {
+        let ei = blood.Ordinal.index(ev_id)
+        if ei < s.b.g.evidence.len() && s.b.g.evidence[ei] is blood.Evidence.Impl { slot, .. } {
+            if blood.row_from(env.sigs, std.u32.MAX, slot) is Option.Some(r) && r.to_u64() < env.sigs.sig_count() {
+                if env.sigs.sig_view(r.to_u64()).node is blood.SigNode.Layer { needs, .. } {
+                    if v_needs_may_suspend(env.sigs, r, needs) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// A call: its operands formed, then the op; a call that can fail ends its block in Fallible, and
 /// one that never returns ends it Unreachable. A view of a small value is passed by value.
 pub fn v_call(env: Env, mut s: State, callee: blood.Callee, args: Vec<CArg>, errors: Vec<blood.SlotPath>, type_args: Vec<blood.TyId>, evidence: Vec<blood.EvidenceId>, ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
@@ -63,6 +143,7 @@ pub fn v_call(env: Env, mut s: State, callee: blood.Callee, args: Vec<CArg>, err
     let Option.Some(pending) = v_operands(env, mut s, passed, VForming.Read, first)? else { return v_dead(mut s, ty, origin) }
     let operands = v_pass(mut s, pending)
     let conventions = [a.access for a in args]
+    let may_suspend = v_callee_may_suspend(env, s, callee, evidence)
     v_at(mut s, origin.id.to_u32())
     let dst = s.b.call(ty, callee, operands, conventions, type_args.clone(), evidence.clone())?
     let op: blood.cfg.OpId = blood.Ordinal.of(s.b.g.ops.rows.len() - 1)
@@ -72,7 +153,7 @@ pub fn v_call(env: Env, mut s: State, callee: blood.Callee, args: Vec<CArg>, err
         if s.cb_fail_slots.len() != 0 && blood.SlotPath.is_forward_marker(errors[errors.len() - 1]) {
             let (all_slots, has_opaque) = callback_collect_call_slots(env, s, args, site(origin))?
             if all_slots.len() != 0 {
-                let (fwd_bb, fwd_temp, ok_bb) = s.b.fallible_forwarding(env.sigs, errors, types)?
+                let (fwd_bb, fwd_temp, ok_bb) = s.b.fallible_forwarding_interruptible(env.sigs, errors, types, may_suspend)?
                 callback_emit_recovery(env, mut s, fwd_bb, fwd_temp, all_slots, has_opaque, errors[errors.len() - 1], origin)?
                 s.b.enter(ok_bb)?
                 let logical = callback_merge_logical_errors(env, errors, all_slots, has_opaque, site(origin))?
@@ -80,7 +161,9 @@ pub fn v_call(env: Env, mut s: State, callee: blood.Callee, args: Vec<CArg>, err
                 return v_new_info(mut s, shape, ty, origin, VInfo.Call { fails: logical, op })
             }
         }
-        s.b.fallible(env.sigs, errors, types)?
+        s.b.fallible_interruptible(env.sigs, errors, types, may_suspend)?
+    } else if may_suspend {
+        s.b.interruptible()?
     }
     let shape = if s.b.g.types.nodes[blood.Ordinal.index(ty)] is blood.TyNode.Never { s.b.end(blood.cfg.Term.Unreachable)?; VShape.Dead } else { VShape.Temp { temp: dst } }
     v_new_info(mut s, shape, ty, origin, VInfo.Call { fails: errors.clone(), op })

@@ -6,11 +6,6 @@ priv fn byte_slice(m: compiler.BirModule, ty: u32) -> bool {
     m.types[ty.to_u64()] is .Slice { elem } && is_byte(m, elem)
 }
 
-priv fn packet_import(sig: compiler.CSignature) -> bool {
-    sig.params.len() == 2 && sig.params[0] is .Slice { writable: false }
-        && sig.params[1] is .Slice { writable: true } && sig.ret is .Int { scalar: .I32 }
-}
-
 priv fn owned_packet(m: compiler.BirModule, f: compiler.BirFunction) -> bool {
     f.params.len() == 1 && byte_slice(m, f.params[0].ty) && f.params[0].convention is .Read
         && m.types[f.return_type.to_u64()] is .Buf { elem } && is_byte(m, elem)
@@ -22,19 +17,56 @@ priv fn packet_export(m: compiler.BirModule, f: compiler.BirFunction) -> bool {
         && m.types[f.return_type.to_u64()] is .Scalar { scalar: .I32 }
 }
 
-priv fn packet_names() -> Vec<str> {
-    ["blood_gc_alloc", "blood_gc_len", "blood_gc_get", "blood_gc_set", "blood_gc_load_u32", "blood_gc_store_u32"]
+priv fn uses_byte_boundary(m: compiler.BirModule, f: compiler.BirFunction) -> bool {
+    if is_boundary_byte_ty(m, f.return_type) { return true }
+    for param in f.params {
+        if is_boundary_byte_ty(m, param.ty) { return true }
+    }
+    false
 }
 
-// The host holds opaque references. A slice can point into the middle of a
-// larger array, so host access checks the logical length before adding offset.
-priv fn packet_helpers(mut types: binfmt.ByteSink, mut funcs: binfmt.ByteSink, mut exports: binfmt.ByteSink, mut code: binfmt.ByteSink, names: Set<str>, first: u64, heap_count: u64, id: u64) fails { compiler.BodyGap } {
+priv fn packet_names() -> Vec<str> {
+    [
+        "blood_gc_alloc",
+        "blood_gc_len",
+        "blood_gc_get",
+        "blood_gc_set",
+        "blood_gc_load_u32",
+        "blood_gc_store_u32",
+        "blood_gc_load_u64",
+        "blood_gc_store_u64",
+        "blood_gc_freeze",
+    ]
+}
+
+// The host holds opaque references. Reads cast to `$Bytes` (accepting both
+// immutable `$RoBytes` strings/slices and mutable `$RwBytes` buffers), while
+// writes cast to `$RwBytes` so attempting to mutate a `str` or frozen slice
+// traps deterministically at the WasmGC type level.
+priv fn packet_helpers(mut types: binfmt.ByteSink, mut funcs: binfmt.ByteSink, mut exports: binfmt.ByteSink, mut code: binfmt.ByteSink, names: Set<str>, first: u64, heap_count: u64, p: Plan) fails { compiler.BodyGap } {
     let helpers = packet_names()
-    types.push_bytes([0x60, 1, 0x7f, 1, 0x6d, 0x60, 1, 0x6d, 1, 0x7f])
+    let id = p.heaps.byte_arr
+    // Function type entries (one per helper, aligned with helper index):
+    // 0: blood_gc_alloc(i32) -> eqref
+    types.push_bytes([0x60, 1, 0x7f, 1, 0x6d])
+    // 1: blood_gc_len(eqref) -> i32
+    types.push_bytes([0x60, 1, 0x6d, 1, 0x7f])
+    // 2: blood_gc_get(eqref, i32) -> i32
+    types.push_bytes([0x60, 2, 0x6d, 0x7f, 1, 0x7f])
+    // 3: blood_gc_set(eqref, i32, i32) -> ()
+    types.push_bytes([0x60, 3, 0x6d, 0x7f, 0x7f, 0])
+    // 4: blood_gc_load_u32(eqref, i32) -> i32
+    types.push_bytes([0x60, 2, 0x6d, 0x7f, 1, 0x7f])
+    // 5: blood_gc_store_u32(eqref, i32, i32) -> ()
+    types.push_bytes([0x60, 3, 0x6d, 0x7f, 0x7f, 0])
+    // 6: blood_gc_load_u64(eqref, i32) -> i64
+    types.push_bytes([0x60, 2, 0x6d, 0x7f, 1, 0x7e])
+    // 7: blood_gc_store_u64(eqref, i32, i64) -> ()
+    types.push_bytes([0x60, 3, 0x6d, 0x7f, 0x7e, 0])
+    // 8: blood_gc_freeze(eqref) -> eqref
+    types.push_bytes([0x60, 1, 0x6d, 1, 0x6d])
+
     for i in 0..helpers.len() {
-        if i == 2 || i == 4 {
-            types.push_bytes([0x60, 2, 0x6d, 0x7f, 1, 0x7f, 0x60, 3, 0x6d, 0x7f, 0x7f, 0])
-        }
         if names.contains(helpers[i]) { fail compiler.BodyGap { reason: "reserved packet export ${helpers[i]}" } }
         index(mut funcs, heap_count + first + i)
         blob(mut exports, helpers[i])
@@ -42,27 +74,33 @@ priv fn packet_helpers(mut types: binfmt.ByteSink, mut funcs: binfmt.ByteSink, m
         index(mut exports, first + i)
         let out = binfmt.ByteSink.new()
         if i == 0 {
+            // blood_gc_alloc: creates writable `$RwBytes`.
             out.push_u8(0)
             get(mut out, 0)
             gc(mut out, 7, id)
             constant(mut out, 0, false)
             get(mut out, 0)
-            gc(mut out, 0, id + 1)
+            gc(mut out, 0, heap_byte_rw(p))
         } else if i == 1 {
+            // blood_gc_len: accepts `$Bytes` (`$RoBytes` or `$RwBytes`).
             out.push_u8(0)
-            part(mut out, id, 0, 2)
+            part(mut out, p, id, 0, 2)
+        } else if i == 8 {
+            // blood_gc_freeze: copies into an immutable `$RoBytes` descriptor.
+            out.push_bytes([1, 1, 0x6d])
+            copy_sequence_mut(mut out, p, id, 0, .None, 1, false)
         } else {
-            // Widen the byte offset for the same checked, unaligned accesses
-            // as native Blood. A short span traps before the first store.
-            let pos = if i == 2 || i == 4 { 2u64 } else { 3u64 }
+            let pos = if i == 2 || i == 4 || i == 6 { 2u64 } else { 3u64 }
             out.push_bytes([1, 1, 0x7e])
             get(mut out, 1)
             out.push_u8(0xad)
             set(mut out, pos)
-            if i == 2 { read_at(mut out, id, 0, pos, true) }
-            else if i == 3 { write_at(mut out, id, 0, pos, 2) }
-            else if i == 4 { load_le(mut out, id, 0, pos, false) }
-            else { store_le(mut out, id, 0, pos, 2, .U32) }
+            if i == 2 { read_at(mut out, p, id, 0, pos, true) }
+            else if i == 3 { write_at(mut out, p, id, 0, pos, 2) }
+            else if i == 4 { load_le(mut out, p, id, 0, pos, false) }
+            else if i == 5 { store_le(mut out, p, id, 0, pos, 2, .U32) }
+            else if i == 6 { load_le(mut out, p, id, 0, pos, true) }
+            else { store_le(mut out, p, id, 0, pos, 2, .U64) }
         }
         out.push_u8(0x0b)
         blob(mut code, out.view())

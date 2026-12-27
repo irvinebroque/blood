@@ -6,6 +6,104 @@ priv fn is_minimum(mut out: binfmt.ByteSink, src: u64, wide: bool) {
     out.push_u8(if wide { 0x51 } else { 0x46 })
 }
 
+priv fn narrow_mask(s: compiler.BirScalar) -> u64 {
+    match s {
+        .U8 | .I8 => 255u64
+        .U16 | .I16 => 65535u64
+        _ => 0xffffffffu64
+    }
+}
+
+priv fn narrow_sign_ext(mut out: binfmt.ByteSink, s: compiler.BirScalar) {
+    match s {
+        .I8 => out.push_u8(0xc0)
+        .I16 => out.push_u8(0xc1)
+        .U8 | .U16 => {
+            constant(mut out, narrow_mask(s), false)
+            out.push_u8(0x71)
+        }
+        _ => ()
+    }
+}
+
+priv fn narrow_bounds_guard(mut out: binfmt.ByteSink, s: compiler.BirScalar, result: u64) {
+    if compiler.is_signed_int(s) {
+        let min_v: u64 = if s is .I8 { (-128i64).to_u64() } else { (-32768i64).to_u64() }
+        let max_v: u64 = if s is .I8 { 127u64 } else { 32767u64 }
+        get(mut out, result)
+        constant(mut out, min_v, false)
+        out.push_u8(0x48) // i32.lt_s
+        get(mut out, result)
+        constant(mut out, max_v, false)
+        out.push_u8(0x4a) // i32.gt_s
+        out.push_u8(0x72) // i32.or
+        guard(mut out)
+    } else {
+        get(mut out, result)
+        constant(mut out, narrow_mask(s), false)
+        out.push_u8(0x4b) // i32.gt_u
+        guard(mut out)
+    }
+}
+
+priv fn swap_bytes(mut out: binfmt.ByteSink, s: compiler.BirScalar, src: u64) fails { compiler.BodyGap } {
+    match s {
+        .U8 | .I8 => get(mut out, src)
+        .U16 | .I16 => {
+            get(mut out, src)
+            constant(mut out, 8, false)
+            out.push_u8(0x74)
+            get(mut out, src)
+            constant(mut out, 8, false)
+            out.push_u8(0x76)
+            constant(mut out, 255, false)
+            out.push_u8(0x71)
+            out.push_u8(0x72)
+            narrow_sign_ext(mut out, s)
+        }
+        .U32 | .I32 => {
+            for k in 0..4u64 {
+                get(mut out, src)
+                if k > 0 { constant(mut out, k * 8, false); out.push_u8(0x76) }
+                constant(mut out, 255, false)
+                out.push_u8(0x71)
+                let sh = (3 - k) * 8
+                if sh > 0 { constant(mut out, sh, false); out.push_u8(0x74) }
+                if k > 0 { out.push_u8(0x72) }
+            }
+        }
+        .U64 | .I64 => {
+            for k in 0..8u64 {
+                get(mut out, src)
+                if k > 0 { constant(mut out, k * 8, true); out.push_u8(0x88) }
+                constant(mut out, 255, true)
+                out.push_u8(0x83)
+                let sh = (7 - k) * 8
+                if sh > 0 { constant(mut out, sh, true); out.push_u8(0x86) }
+                if k > 0 { out.push_u8(0x84) }
+            }
+        }
+        _ => fail compiler.BodyGap { reason: "unsupported swap_bytes scalar" }
+    }
+}
+
+priv fn math_unary(mut out: binfmt.ByteSink, s: compiler.BirScalar, kind: compiler.BirMathOp, src: u64) fails { compiler.BodyGap } {
+    let f64_mode = match s {
+        .F32 => false
+        .F64 => true
+        _ => fail compiler.BodyGap { reason: "unsupported math scalar" }
+    }
+    get(mut out, src)
+    let op: u8 = match kind {
+        .Abs => if f64_mode { 0x99 } else { 0x8b }
+        .Ceil => if f64_mode { 0x9b } else { 0x8d }
+        .Floor => if f64_mode { 0x9c } else { 0x8e }
+        .Trunc => if f64_mode { 0x9d } else { 0x8f }
+        .Sqrt => if f64_mode { 0x9f } else { 0x91 }
+    }
+    out.push_u8(op)
+}
+
 priv fn unary(mut out: binfmt.ByteSink, m: compiler.BirModule, ty: u32, kind: compiler.BirUnaryOp, src: u64) fails { compiler.BodyGap } {
     if kind is .BoolNot {
         get(mut out, src)
@@ -13,8 +111,62 @@ priv fn unary(mut out: binfmt.ByteSink, m: compiler.BirModule, ty: u32, kind: co
         return
     }
     let .Scalar { scalar } = m.types[ty.to_u64()] else { fail compiler.BodyGap { reason: "non-scalar unary operation" } }
-    if compiler.bit_width(scalar) < 32 { fail compiler.BodyGap { reason: "narrow unary operation" } }
+    if kind is .FloatNeg {
+        get(mut out, src)
+        out.push_u8(if scalar is .F64 { 0x9a } else if scalar is .F32 { 0x8c } else { fail compiler.BodyGap { reason: "f16 float neg" } })
+        return
+    }
+    if kind is .SwapBytes {
+        swap_bytes(mut out, scalar, src)?
+        return
+    }
+    let bits = compiler.bit_width(scalar)
     let wide = integer(scalar)? == 0x7e
+    if bits < 32 {
+        let mask = narrow_mask(scalar)
+        match kind {
+            .BitNot => {
+                get(mut out, src)
+                constant(mut out, if compiler.is_signed_int(scalar) { std.u64.MAX } else { mask }, false)
+                out.push_u8(0x73)
+                narrow_sign_ext(mut out, scalar)
+            }
+            .PopCount => {
+                get(mut out, src)
+                constant(mut out, mask, false)
+                out.push_bytes([0x71, 0x69])
+            }
+            .LeadingZeros => {
+                get(mut out, src)
+                constant(mut out, mask, false)
+                out.push_bytes([0x71, 0x67])
+                constant(mut out, 32 - bits, false)
+                out.push_u8(0x6b)
+            }
+            .TrailingZeros => {
+                get(mut out, src)
+                constant(mut out, mask, false)
+                out.push_u8(0x71)
+                constant(mut out, 1u64 << bits, false)
+                out.push_bytes([0x72, 0x68])
+            }
+            .IntNegChecked | .IntNegWrap | .IntNegNoWrap => {
+                if kind is .IntNegChecked && compiler.is_signed_int(scalar) {
+                    let min_v: u64 = if scalar is .I8 { (-128i64).to_u64() } else { (-32768i64).to_u64() }
+                    get(mut out, src)
+                    constant(mut out, min_v, false)
+                    out.push_u8(0x46)
+                    guard(mut out)
+                }
+                constant(mut out, 0, false)
+                get(mut out, src)
+                out.push_u8(0x6b)
+                narrow_sign_ext(mut out, scalar)
+            }
+            _ => fail compiler.BodyGap { reason: "unsupported narrow unary operation" }
+        }
+        return
+    }
     match kind {
         .BitNot => {
             get(mut out, src)
@@ -65,16 +217,76 @@ priv fn mul_high(mut out: binfmt.ByteSink, a: u64, b: u64, tmp: u64) {
     out.push_bytes([0xa7, 0xad, 0x7c, 0x42, 32, 0x88, 0x7c])
 }
 
+priv fn float_binary(mut out: binfmt.ByteSink, s: compiler.BirScalar, kind: compiler.BirBinOp, a: u64, b: u64) fails { compiler.BodyGap } {
+    let f64_mode = match s {
+        .F32 => false
+        .F64 => true
+        _ => fail compiler.BodyGap { reason: "f16 float binary" }
+    }
+    if kind is .FloatRem {
+        // IEEE fmod/rem: a - trunc(a / b) * b; handle |b| == inf -> a.
+        get(mut out, b)
+        out.push_u8(if f64_mode { 0x99 } else { 0x8b }) // abs(b)
+        if f64_mode { constant_f64(mut out, 0x7ff0_0000_0000_0000u64) } else { constant_f32(mut out, 0x7f80_0000u64) }
+        out.push_u8(if f64_mode { 0x61 } else { 0x5b }) // abs(b) == inf
+        out.push_bytes([0x04, if f64_mode { 0x7c } else { 0x7d }])
+        // if abs(b) == inf: if a is finite return a else NaN (a - a)
+        get(mut out, a)
+        out.push_u8(if f64_mode { 0x99 } else { 0x8b })
+        if f64_mode { constant_f64(mut out, 0x7ff0_0000_0000_0000u64) } else { constant_f32(mut out, 0x7f80_0000u64) }
+        out.push_u8(if f64_mode { 0x63 } else { 0x5d }) // abs(a) < inf
+        out.push_bytes([0x04, if f64_mode { 0x7c } else { 0x7d }])
+        get(mut out, a)
+        out.push_u8(0x05)
+        get(mut out, a)
+        get(mut out, a)
+        out.push_u8(if f64_mode { 0xa1 } else { 0x93 }) // inf - inf = NaN
+        out.push_u8(0x0b)
+        out.push_u8(0x05)
+        get(mut out, a)
+        get(mut out, a)
+        get(mut out, b)
+        out.push_u8(if f64_mode { 0xa3 } else { 0x95 }) // a / b
+        out.push_u8(if f64_mode { 0x9d } else { 0x8f }) // trunc(a / b)
+        get(mut out, b)
+        out.push_u8(if f64_mode { 0xa2 } else { 0x94 }) // * b
+        out.push_u8(if f64_mode { 0xa1 } else { 0x93 }) // a - ...
+        out.push_u8(0x0b)
+        return
+    }
+    let op: u8 = match kind {
+        .Eq => if f64_mode { 0x61 } else { 0x5b }
+        .Ne => if f64_mode { 0x62 } else { 0x5c }
+        .Lt => if f64_mode { 0x63 } else { 0x5d }
+        .Gt => if f64_mode { 0x64 } else { 0x5e }
+        .Le => if f64_mode { 0x65 } else { 0x5f }
+        .Ge => if f64_mode { 0x66 } else { 0x60 }
+        .FloatAdd => if f64_mode { 0xa0 } else { 0x92 }
+        .FloatSub => if f64_mode { 0xa1 } else { 0x93 }
+        .FloatMul => if f64_mode { 0xa2 } else { 0x94 }
+        .FloatDiv => if f64_mode { 0xa3 } else { 0x95 }
+        _ => fail compiler.BodyGap { reason: "unsupported float binary operation" }
+    }
+    get(mut out, a)
+    get(mut out, b)
+    out.push_u8(op)
+}
+
 priv fn binary(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, ty: u32, kind: compiler.BirBinOp, lhs: u32, rhs: u32, dst: u32) fails { compiler.BodyGap } {
     let scalar = match m.types[ty.to_u64()] {
         .Scalar { scalar } => scalar
         .Bool => compiler.BirScalar.U8
-        _ => fail compiler.BodyGap { reason: "non-integer binary operation" }
+        _ => fail compiler.BodyGap { reason: "non-scalar binary operation" }
+    }
+    let a = reg(p, lhs)
+    let b = reg(p, rhs)
+    if compiler.is_float(scalar) {
+        float_binary(mut out, scalar, kind, a, b)?
+        return
     }
     let wide = integer(scalar)? == 0x7e
     let signed = compiler.is_signed_int(scalar)
-    let a = reg(p, lhs)
-    let b = reg(p, rhs)
+    let bits = compiler.bit_width(scalar)
     let compare: u8 = if wide { 0x51 } else { 0x46 }
     let math: u8 = if wide { 0x7c } else { 0x6a }
     let sign: u8 = if signed { 0 } else { 1 }
@@ -84,7 +296,7 @@ priv fn binary(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, ty: u32
     }
     if kind is .ShlChecked || kind is .ShrChecked {
         get(mut out, b)
-        constant(mut out, compiler.bit_width(scalar), wide)
+        constant(mut out, bits, wide)
         out.push_u8(compare + 9)
         guard(mut out)
     }
@@ -109,20 +321,58 @@ priv fn binary(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, ty: u32
         .ShrChecked | .ShrInRange | .ShrWrap => math + 11 + sign
         _ => fail compiler.BodyGap { reason: "unsupported binary operation" }
     }
-    if opcode >= math && compiler.bit_width(scalar) < 32 {
-        if !(scalar is .U8) || opcode > math + 12 { fail compiler.BodyGap { reason: "narrow arithmetic" } }
+    if opcode >= math && bits < 32 {
+        let mask = narrow_mask(scalar)
+        if kind is .RotateLeft || kind is .RotateRight {
+            let result = reg(p, dst)
+            // Compute rotate on unsigned masked narrow bits.
+            get(mut out, b)
+            constant(mut out, bits - 1, false)
+            out.push_u8(0x71) // shift = b & (bits - 1)
+            set(mut out, result)
+            get(mut out, a)
+            constant(mut out, mask, false)
+            out.push_u8(0x71)
+            get(mut out, result)
+            out.push_u8(if kind is .RotateLeft { 0x74 } else { 0x76 })
+            get(mut out, a)
+            constant(mut out, mask, false)
+            out.push_u8(0x71)
+            constant(mut out, bits, false)
+            get(mut out, result)
+            out.push_bytes([0x6b, 0x41])
+            binfmt.push_sleb128(mut out, (bits - 1).to_i64())
+            out.push_u8(0x71)
+            out.push_u8(if kind is .RotateLeft { 0x76 } else { 0x74 })
+            out.push_u8(0x72)
+            narrow_sign_ext(mut out, scalar)
+            return
+        }
+        if signed && (kind is .IntDivChecked || kind is .IntRemChecked) {
+            let min_v: u64 = if scalar is .I8 { (-128i64).to_u64() } else { (-32768i64).to_u64() }
+            get(mut out, a)
+            constant(mut out, min_v, false)
+            out.push_u8(0x46)
+            get(mut out, b)
+            constant(mut out, std.u64.MAX, false)
+            out.push_bytes([0x46, 0x71])
+            guard(mut out)
+        }
         get(mut out, a)
         get(mut out, b)
-        if kind is .ShlWrap || kind is .ShrWrap { out.push_bytes([0x41, 7, 0x71]) }
+        if kind is .ShlWrap || kind is .ShrWrap {
+            constant(mut out, bits - 1, false)
+            out.push_u8(0x71)
+        }
         out.push_u8(opcode)
         if kind is .IntAddChecked || kind is .IntSubChecked || kind is .IntMulChecked {
-            set(mut out, reg(p, dst))
-            get(mut out, reg(p, dst))
-            constant(mut out, 255, false)
-            out.push_u8(0x4b)
-            guard(mut out)
-            get(mut out, reg(p, dst))
-        } else if opcode <= math + 2 || opcode == math + 10 { constant(mut out, 255, false); out.push_u8(0x71) }
+            let result = reg(p, dst)
+            set(mut out, result)
+            narrow_bounds_guard(mut out, scalar, result)
+            get(mut out, result)
+        } else if opcode <= math + 2 || opcode == math + 10 {
+            narrow_sign_ext(mut out, scalar)
+        }
         return
     }
     if signed && kind is .IntRemChecked {
@@ -140,8 +390,6 @@ priv fn binary(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, ty: u32
     let result = reg(p, dst)
     set(mut out, result)
     if kind is .IntMulChecked {
-        // For b != 0 an exact product divided by b recovers a. The signed
-        // division trap on MIN / -1 is itself an overflowing product.
         get(mut out, b)
         constant(mut out, 0, wide)
         out.push_bytes([compare + 1, 0x04, 0x40])
@@ -155,8 +403,6 @@ priv fn binary(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, ty: u32
         get(mut out, result)
         return
     } else if signed {
-        // Addition overflows if both operand signs differ from the sum.
-        // Subtraction overflows if the operands and the left/result differ.
         get(mut out, a)
         get(mut out, result)
         out.push_u8(math + 9)
@@ -175,30 +421,285 @@ priv fn binary(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, ty: u32
     get(mut out, result)
 }
 
-priv fn baked_value(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, def: u32, ty: u32) fails { compiler.BodyGap } {
+priv fn emit_cast(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, src_ty: u32, dst_ty: u32, kind: compiler.BirCastKind, src: u32) fails { compiler.BodyGap } {
+    get(mut out, reg(p, src))
+    let .Scalar { scalar: dst_s } = m.types[dst_ty.to_u64()] else { fail compiler.BodyGap { reason: "cast to non-scalar" } }
+    let from = value_type(m, src_ty)?
+    let to = scalar_wasm_ty(dst_s)?
+    match kind {
+        .IntExtendUnsigned | .IntExtendSigned => {
+            if from != to { out.push_u8(if kind is .IntExtendSigned { 0xac } else { 0xad }) }
+        }
+        .IntTrunc => {
+            if from != to { out.push_u8(0xa7) }
+        }
+        .IntToFloatSigned => {
+            let op: u8 = if to == 0x7d { if from == 0x7e { 0xb4 } else { 0xb2 } } else { if from == 0x7e { 0xb9 } else { 0xb7 } }
+            out.push_u8(op)
+            return
+        }
+        .IntToFloatUnsigned => {
+            let op: u8 = if to == 0x7d { if from == 0x7e { 0xb5 } else { 0xb3 } } else { if from == 0x7e { 0xba } else { 0xb8 } }
+            out.push_u8(op)
+            return
+        }
+        .FloatToIntSatSigned => {
+            let sub: u8 = if from == 0x7d { if to == 0x7e { 4 } else { 0 } } else { if to == 0x7e { 6 } else { 2 } }
+            out.push_bytes([0xfc, sub])
+            if dst_s is .I8 || dst_s is .I16 {
+                let min_v: u64 = if dst_s is .I8 { (-128i64).to_u64() } else { (-32768i64).to_u64() }
+                let max_v: u64 = if dst_s is .I8 { 127u64 } else { 32767u64 }
+                let tmp = scratch(p) + 2
+                set(mut out, tmp)
+                constant(mut out, min_v, false)
+                get(mut out, tmp)
+                get(mut out, tmp)
+                constant(mut out, min_v, false)
+                out.push_bytes([0x48, 0x1b]) // if tmp < min then min else tmp
+                set(mut out, tmp)
+                constant(mut out, max_v, false)
+                get(mut out, tmp)
+                get(mut out, tmp)
+                constant(mut out, max_v, false)
+                out.push_bytes([0x4a, 0x1b])
+            }
+            return
+        }
+        .FloatToIntSatUnsigned => {
+            let sub: u8 = if from == 0x7d { if to == 0x7e { 5 } else { 1 } } else { if to == 0x7e { 7 } else { 3 } }
+            out.push_bytes([0xfc, sub])
+            if dst_s is .U8 || dst_s is .U16 {
+                let max_v = narrow_mask(dst_s)
+                let tmp = scratch(p) + 2
+                set(mut out, tmp)
+                constant(mut out, max_v, false)
+                get(mut out, tmp)
+                get(mut out, tmp)
+                constant(mut out, max_v, false)
+                out.push_bytes([0x4b, 0x1b]) // if tmp > max then max else tmp
+            }
+            return
+        }
+        .FloatExtend => { out.push_u8(0xbb); return }
+        .FloatTrunc => { out.push_u8(0xb6); return }
+        .Bitcast => {
+            if from == 0x7d && to == 0x7f { out.push_u8(0xbc); return }
+            if from == 0x7c && to == 0x7e { out.push_u8(0xbd); return }
+            if from == 0x7f && to == 0x7d { out.push_u8(0xbe); return }
+            if from == 0x7e && to == 0x7c { out.push_u8(0xbf); return }
+        }
+    }
+    narrow_sign_ext(mut out, dst_s)
+}
+
+priv fn emit_carry_arith(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, dst: u32, scalar: compiler.BirScalar, op: compiler.BirCarryOp, lhs: u32, rhs: u32, carry: u32) fails { compiler.BodyGap } {
+    let wide = integer(scalar)? == 0x7e
+    let bits = compiler.bit_width(scalar)
+    let a = reg(p, lhs)
+    let b = reg(p, rhs)
+    let c = reg(p, carry)
+    let tmp = scratch(p)
+    let sum_l = if wide { tmp + 3 } else { tmp + 2 }
+    // Normalize carry bool to 0/1 of operand width.
+    if wide {
+        // Compute in u64: s1 = a +/- b; c1 = overflow1; s2 = s1 +/- c; c2 = overflow2; out = (s2, c1 | c2).
+        let math: u8 = if op is .Add { 0x7c } else { 0x7d }
+        get(mut out, a); get(mut out, b); out.push_u8(math)
+        set(mut out, sum_l)
+        get(mut out, sum_l); get(mut out, c); out.push_u8(0xad); out.push_u8(math) // result word on stack
+        // carry_out = (Add: (s1 <u a) | (s2 <u s1), Sub: (a <u b) | (s1 <u c))
+        if op is .Add {
+            get(mut out, sum_l); get(mut out, a); out.push_u8(0x54)
+            get(mut out, sum_l); get(mut out, c); out.push_u8(0xad); out.push_u8(0x7c)
+            get(mut out, sum_l); out.push_u8(0x54)
+            out.push_u8(0x72)
+        } else {
+            get(mut out, a); get(mut out, b); out.push_u8(0x54)
+            get(mut out, sum_l); get(mut out, c); out.push_u8(0xad); out.push_u8(0x54)
+            out.push_u8(0x72)
+        }
+    } else {
+        // Widen <=32-bit unsigned operands to i64 so carry-out is just bit `bits`!
+        let mask = narrow_mask(scalar)
+        get(mut out, a); out.push_u8(0xad)
+        if bits < 32 { constant(mut out, mask, true); out.push_u8(0x83) }
+        get(mut out, b); out.push_u8(0xad)
+        if bits < 32 { constant(mut out, mask, true); out.push_u8(0x83) }
+        out.push_u8(if op is .Add { 0x7c } else { 0x7d })
+        get(mut out, c); out.push_u8(0xad)
+        out.push_u8(if op is .Add { 0x7c } else { 0x7d })
+        set(mut out, tmp + 3) // full 64-bit result
+        get(mut out, tmp + 3); out.push_u8(0xa7)
+        if bits < 32 { constant(mut out, mask, false); out.push_u8(0x71) }
+        get(mut out, tmp + 3)
+        constant(mut out, bits, true)
+        out.push_bytes([0x88, 0xa7, 0x41, 1, 0x71])
+    }
+    gc(mut out, 0, tuple_index(p, base_type(m, f.reg_types[dst.to_u64()]).to_u32())?)
+}
+
+priv fn emit_crc32_ieee(mut out: binfmt.ByteSink, p: Plan, crc: u64, data: u64, dst: u64) {
+    let id = p.heaps.byte_arr
+    let tmp = scratch(p)
+    let pos = tmp + 2
+    // Standard IEEE 802.3 reflected CRC-32 (polynomial 0xedb88320).
+    get(mut out, crc)
+    constant(mut out, 0xffffffffu64, false)
+    out.push_u8(0x73) // crc = ~crc
+    set(mut out, dst)
+    constant(mut out, 0, false)
+    set(mut out, pos)
+    out.push_bytes([2, 0x40, 3, 0x40])
+    get(mut out, pos)
+    part(mut out, p, id, data, 2)
+    out.push_bytes([0x4f, 0x0d, 1]) // pos >= len -> break
+    get(mut out, dst)
+    part(mut out, p, id, data, 0)
+    part(mut out, p, id, data, 1)
+    get(mut out, pos)
+    out.push_u8(0x6a)
+    gc(mut out, 13, id) // array.get_u
+    out.push_u8(0x73) // crc ^= byte
+    set(mut out, dst)
+    for _ in 0..8 {
+        // crc = (crc >>> 1) ^ (0xedb88320 & (0 - (crc & 1)))
+        get(mut out, dst)
+        constant(mut out, 1, false)
+        out.push_u8(0x76)
+        constant(mut out, 0, false)
+        get(mut out, dst)
+        constant(mut out, 1, false)
+        out.push_bytes([0x71, 0x6b])
+        constant(mut out, 0xedb88320u64, false)
+        out.push_bytes([0x71, 0x73])
+        set(mut out, dst)
+    }
+    get(mut out, pos)
+    out.push_bytes([0x41, 1, 0x6a])
+    set(mut out, pos)
+    out.push_bytes([0x0c, 0, 0x0b, 0x0b])
+    get(mut out, dst)
+    constant(mut out, 0xffffffffu64, false)
+    out.push_u8(0x73)
+    set(mut out, dst)
+}
+
+priv fn baked_node(mut out: binfmt.ByteSink, m: compiler.BirModule, mut p: Plan, idx: u32, ty: u32) fails { compiler.BodyGap } {
+    if idx.to_u64() >= m.baked.len() { fail compiler.BodyGap { reason: "out-of-range baked constant" } }
+    match m.baked[idx.to_u64()] {
+        .Unit => constant(mut out, 0, false)
+        .Bool { value } => constant(mut out, if value { 1 } else { 0 }, false)
+        .Scalar { scalar, bits } => {
+            if scalar is .F32 { constant_f32(mut out, bits) }
+            else if scalar is .F64 { constant_f64(mut out, bits) }
+            else { constant(mut out, compiler.canonical_scalar_bits(scalar, bits), integer(scalar)? == 0x7e) }
+        }
+        .Str { value } => {
+            emit_str_bytes(mut out, mut p, value)
+        }
+        .Tuple { items } => {
+            let .Tuple { items: elem_tys } = m.types[base_type(m, ty)] else { fail compiler.BodyGap { reason: "expected tuple type for constant" } }
+            for k in 0..items.len() {
+                baked_node(mut out, m, mut p, items[k], elem_tys[k])?
+            }
+            gc(mut out, 0, tuple_index(p, base_type(m, ty).to_u32())?)
+        }
+        .Struct { def, fields } => {
+            let id = shape_index(p, def)?
+            let shape = p.shapes.values_view()[id]
+            for s in m.structs {
+                if s.def != def { continue }
+                for k in 0..s.fields.len() {
+                    let fname = s.fields[k].name
+                    let val_opt: Option<u32> = for cf in fields { if cf.name == fname { break .Some(cf.value) } } else { .None }
+                    let val_idx = val_opt ?? fail compiler.BodyGap { reason: "missing constant struct field $fname" }
+                    baked_node(mut out, m, mut p, val_idx, shape.fields[k])?
+                }
+                gc(mut out, 0, id)
+                return
+            }
+            fail compiler.BodyGap { reason: "missing struct def for constant" }
+        }
+        .Enum { def, variant, fields } => {
+            let id = shape_index(p, def)?
+            let shape = p.shapes.values_view()[id]
+            for e in m.enums {
+                if e.def != def { continue }
+                let v_idx: u32 = for vi in 0..e.variants.len() { if e.variants[vi].name == variant { break vi.to_u32() } } else {
+                    fail compiler.BodyGap { reason: "missing enum variant $variant in constant" }
+                }
+                let start = shape.starts[v_idx.to_u64()]
+                let vdef = e.variants[v_idx.to_u64()]
+                constant(mut out, v_idx.to_u64(), false)
+                for k in 0..shape.fields.len() {
+                    if k >= start && k - start < vdef.fields.len() {
+                        let fname = vdef.fields[k - start].name
+                        let val_opt: Option<u32> = for cf in fields { if cf.name == fname { break .Some(cf.value) } } else { .None }
+                        let val_idx = val_opt ?? fail compiler.BodyGap { reason: "missing constant enum field $fname" }
+                        baked_node(mut out, m, mut p, val_idx, shape.fields[k])?
+                    } else {
+                        default_value(mut out, m, p, shape.fields[k])?
+                    }
+                }
+                gc(mut out, 0, id)
+                return
+            }
+            fail compiler.BodyGap { reason: "missing enum def for constant" }
+        }
+        .Array { items } => {
+            let elem_ty: u32 = match m.types[base_type(m, ty)] {
+                .Array { elem, .. } | .Slice { elem } | .Buf { elem } => elem
+                _ => fail compiler.BodyGap { reason: "expected array/slice type for constant" }
+            }
+            let id = array_id(m, p, ty)?
+            let writable = m.types[base_type(m, ty)] is .Array || m.types[base_type(m, ty)] is .Buf
+            if items.is_empty() {
+                constant(mut out, 0, false)
+                gc(mut out, 7, id)
+                fixed_sequence_mut(mut out, p, id, 0, writable)
+                return
+            }
+            let is_scalar_data: bool = match m.types[base_type(m, elem_ty)] {
+                .Scalar { scalar } => !(scalar is .F16)
+                .Bool => true
+                _ => false
+            }
+            if is_scalar_data && items.len() > 4 {
+                let off = p.data.bytes.len()
+                let elem_bytes: u64 = match m.types[base_type(m, elem_ty)] {
+                    .Bool => 1
+                    .Scalar { scalar } => compiler.bit_width(scalar) / 8
+                    _ => 4
+                }
+                for it in items {
+                    match m.baked[it.to_u64()] {
+                        .Bool { value } => p.data.bytes.push(if value { 1 } else { 0 })
+                        .Scalar { scalar, bits } => {
+                            let raw = if compiler.is_float(scalar) { bits } else { compiler.canonical_scalar_bits(scalar, bits) }
+                            data_pool_push_le(mut p.data, raw, elem_bytes)
+                        }
+                        _ => fail compiler.BodyGap { reason: "non-scalar element in scalar constant array" }
+                    }
+                }
+                emit_array_from_data(mut out, id, off, items.len())
+                fixed_sequence_mut(mut out, p, id, items.len(), writable)
+                return
+            }
+            if items.len() > 10000 { fail compiler.BodyGap { reason: "non-scalar constant array exceeds limit" } }
+            for it in items { baked_node(mut out, m, mut p, it, elem_ty)? }
+            gc(mut out, 8, id)
+            index(mut out, items.len())
+            fixed_sequence_mut(mut out, p, id, items.len(), writable)
+        }
+        _ => fail compiler.BodyGap { reason: "unsupported constant" }
+    }
+}
+
+priv fn baked_value(mut out: binfmt.ByteSink, m: compiler.BirModule, mut p: Plan, def: u32, ty: u32) fails { compiler.BodyGap } {
     for c in m.consts {
         if c.def != def { continue }
         let n = c.value ?? fail compiler.BodyGap { reason: "unresolved constant" }
-        match m.baked[n.to_u64()] {
-            .Scalar { scalar, bits } => constant(mut out, compiler.canonical_scalar_bits(scalar, bits), integer(scalar)? == 0x7e)
-            .Str { value } if value.len() <= 10000 => {
-                for i in 0..value.len() { constant(mut out, value.byte(i).to_u64(), false) }
-                gc(mut out, 8, p.shapes.len() + 2)
-                index(mut out, value.len())
-                fixed_sequence(mut out, p.shapes.len() + 2, value.len())
-            }
-            .Array { items } if items.len() <= 10000 => {
-                let id = array_id(m, p, ty)?
-                for i in items {
-                    let .Scalar { scalar, bits } = m.baked[i.to_u64()] else { fail compiler.BodyGap { reason: "non-scalar array constant" } }
-                    constant(mut out, compiler.canonical_scalar_bits(scalar, bits), integer(scalar)? == 0x7e)
-                }
-                gc(mut out, 8, id)
-                index(mut out, items.len())
-                fixed_sequence(mut out, id, items.len())
-            }
-            _ => fail compiler.BodyGap { reason: "unsupported constant" }
-        }
+        baked_node(mut out, m, mut p, n, ty)?
         return
     }
     fail compiler.BodyGap { reason: "missing constant" }

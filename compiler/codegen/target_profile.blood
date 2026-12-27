@@ -587,9 +587,9 @@ pub fn TargetProfile.uses_comdat(p: TargetProfile) -> bool {
 
 @derive(Copy)
 priv enum SuffixEmpty { Allow, Require }
-/// The C environment / ABI family is independent of the LLVM machine layout: Linux has two (`Gnu` and `Musl`), and Android uses `Android` (Bionic).
+/// The C environment / ABI family is independent of the LLVM machine layout: Linux has two (`Gnu` and `Musl`), Android uses `Android` (Bionic), and WebAssembly has linear (`Wasm`) and managed GC (`WasmGc`).
 @derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
-pub enum ParsedEnv { Darwin, Gnu, Msvc, Wasm, Musl, Android }
+pub enum ParsedEnv { Darwin, Gnu, Msvc, Wasm, Musl, Android, WasmGc }
 
 /// Canonical validated build target: one `TARGET_PROFILES` machine profile plus its C environment,
 /// keeping Linux GNU and musl distinct while sharing LLVM lowering.
@@ -602,11 +602,14 @@ pub fn ParsedTarget.profile(t: ParsedTarget) -> TargetProfile {
     target_profile(t.target)
 }
 
-/// The canonical LLVM triple for `t`, preserving environment-specific spellings such as Linux musl.
+/// The canonical LLVM triple for `t`, preserving environment-specific spellings such as Linux musl and WasmGC.
 pub fn ParsedTarget.triple(t: ParsedTarget) -> str {
     if t.env is ParsedEnv.Musl {
         if t.target is LlvmTarget.X86_64Linux { return "x86_64-unknown-linux-musl" }
         if t.target is LlvmTarget.Aarch64Linux { return "aarch64-unknown-linux-musl" }
+    }
+    if t.env is ParsedEnv.WasmGc && t.target is LlvmTarget.Wasm32Unknown {
+        return "wasm32-unknown-wasmgc"
     }
     t.profile().triple()
 }
@@ -738,6 +741,8 @@ priv fn triple_env_named(part: str) -> Option<ParsedEnv> {
         .Some(ParsedEnv.Gnu)
     } else if part == "msvc" {
         .Some(ParsedEnv.Msvc)
+    } else if part == "wasmgc" {
+        .Some(ParsedEnv.WasmGc)
     } else if triple_is_android_env(part) {
         .Some(ParsedEnv.Android)
     } else {
@@ -758,10 +763,10 @@ pub fn compiler.triple_default_env(os: TargetOsKind) -> ParsedEnv {
     }
 }
 
-/// Whether a triple may pair `os` with `env`: each OS accepts its [[triple_default_env]], and
-/// Linux also accepts musl.
+/// Whether a triple may pair `os` with `env`: each OS accepts its [[triple_default_env]],
+/// Linux also accepts musl, and freestanding wasm (`Unknown`) also accepts `WasmGc`.
 priv fn triple_env_matches(os: TargetOsKind, env: ParsedEnv) -> bool {
-    env == triple_default_env(os) || (os is .Linux && env is .Musl)
+    env == triple_default_env(os) || (os is .Linux && env is .Musl) || (os is .Unknown && env is .WasmGc)
 }
 
 priv fn triple_shortcut(name: str) -> Option<LlvmTarget> {
@@ -781,6 +786,9 @@ priv fn triple_shortcut(name: str) -> Option<LlvmTarget> {
 /// suffixes). Surrounding whitespace is trimmed.
 pub fn compiler.target_from_name_or_triple(text: str) -> Option<ParsedTarget> {
     let name: str = text.trim()
+    if name == "wasmgc" {
+        return .Some(ParsedTarget { target: LlvmTarget.Wasm32Unknown, env: ParsedEnv.WasmGc })
+    }
     for p in TARGET_PROFILES {
         if p.spelling() == name {
             return .Some(ParsedTarget { target: p.target, env: triple_default_env(p.os) })
@@ -824,6 +832,9 @@ priv fn parse_triple_checked(name: str) -> Result<ParsedTarget, AppleTripleRejec
     if n < 2 || n > 4 { return .Err(.Unrecognized) }
     let .Some(arch) = triple_arch_named(parts[0]) else { return .Err(.Unrecognized) }
     let vendor: ParsedVendor = ParsedVendor.None
+    if arch is TargetArch.Wasm32 && ((n == 3 && parts[1] == "unknown" && parts[2] == "wasmgc") || (n == 2 && parts[1] == "wasmgc")) {
+        return .Ok(ParsedTarget { target: LlvmTarget.Wasm32Unknown, env: ParsedEnv.WasmGc })
+    }
     let os: TargetOsKind = TargetOsKind.Unknown
     let os_part: str = ""
     let env: Option<ParsedEnv> = .None

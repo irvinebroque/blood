@@ -10,13 +10,15 @@ priv fn callable_key(m: compiler.BirModule, p: Plan, ty: u32) -> ShapeKey {
     .Callable(ty)
 }
 
-priv fn add_target(m: compiler.BirModule, mut p: Plan, f: compiler.BirFunction, dst: u32, code: u32, fields: Vec<u32>) {
+priv fn add_target(m: compiler.BirModule, mut p: Plan, f: compiler.BirFunction, dst: u32, code: u32, fields: Vec<u32>, boxed_pos: Vec<u64>) {
     let key = callable_key(m, p, base_type(m, f.reg_types[dst.to_u64()]).to_u32())
     let shape = p.shapes.get_cloned(key) ?? Shape {}
     if shape.targets.contains(code) { return }
+    let base_off = shape.fields.len()
     shape.targets.push(code)
-    shape.starts.push(shape.fields.len())
+    shape.starts.push(base_off)
     for ty in fields { shape.fields.push(ty) }
+    for bp in boxed_pos { let _ = shape.boxed_fields.insert(base_off + bp) }
     p.shapes.insert(key, shape)
 }
 
@@ -32,11 +34,24 @@ priv fn make_callable(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, 
         if shape.targets[k] != code { continue }
         constant(mut out, k, false)
         for i in 0..shape.fields.len() {
-            if i == shape.starts[k] { arguments(mut out, m, p, f, captures)? }
+            if i == shape.starts[k] {
+                for cap in captures {
+                    match cap {
+                        .ByPlace { place, convention: .Inout } => {
+                            // Pass the boxed MutCell handle directly without dereferencing.
+                            get(mut out, slot_id(p, place.root))
+                        }
+                        .ByPlace { place, .. } => load(mut out, m, p, f, place)?
+                        .ByValue { reg: r, .. } => get(mut out, reg(p, r))
+                    }
+                }
+            }
             if i >= shape.starts[k] && i - shape.starts[k] < captures.len() { continue }
-            let ty = value_type(m, shape.fields[i])?
-            if ty == 0x6d { null_value(mut out, m, p, shape.fields[i])? }
-            else { constant(mut out, 0, ty == 0x7e) }
+            if shape.boxed_fields.contains(i) {
+                out.push_bytes([0xd0, 0x6d])
+            } else {
+                default_value(mut out, m, p, shape.fields[i])?
+            }
         }
         gc(mut out, 0, id)
         return
@@ -44,21 +59,21 @@ priv fn make_callable(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, 
     fail compiler.BodyGap { reason: "unknown closure target" }
 }
 
-priv fn call_function(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, dst: u32, callee: u32, args: Vec<compiler.BirCallArg>) fails { compiler.BodyGap } {
+priv fn call_function(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, dst: u32, callee: u32, args: Vec<compiler.BirCallArg>, ctx_local: Option<u64>) fails { compiler.BodyGap } {
     let id = callable_id(m, p, f, callee)?
     let shape = p.shapes.values_view()[id]
-    for arg in args {
-        if arg is .ByPlace { convention: .Inout, .. } || arg is .ByValue { convention: .Inout, .. } {
-            fail compiler.BodyGap { reason: "mutable closure argument" }
-        }
-    }
     out.push_bytes([2, 0x40])
     for k in 0..shape.targets.len() {
+        let target_def = shape.targets[k]
         get(mut out, reg(p, callee))
         cast_ref(mut out, id)
         field(mut out, id, 0)
         constant(mut out, k, false)
         out.push_bytes([0x46, 4, 0x40])
+        if p.cont.suspending_defs.contains(target_def) {
+            let ctx = ctx_local ?? fail compiler.BodyGap { reason: "suspending closure called from non-suspending function" }
+            get(mut out, ctx)
+        }
         arguments(mut out, m, p, f, args)?
         let end = if k + 1 < shape.starts.len() { shape.starts[k + 1] } else { shape.fields.len() }
         for i in shape.starts[k]..end {
@@ -67,7 +82,18 @@ priv fn call_function(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, 
             field(mut out, id, i + 1)
         }
         out.push_u8(0x10)
-        index(mut out, p.functions.get(shape.targets[k]) ?? fail compiler.BodyGap { reason: "unknown function" })
+        index(mut out, p.functions.get(target_def) ?? fail compiler.BodyGap { reason: "unknown function" })
+        for ai in 0..args.len() {
+            match args[args.len() - 1 - ai] {
+                .ByPlace { place, convention: .Inout } if writeback(m, compiler.place_ty(f, place)) => {
+                    store(mut out, m, p, f, place)?
+                }
+                .ByValue { reg: r, convention: .Inout } if writeback(m, f.reg_types[r.to_u64()]) => {
+                    fail compiler.BodyGap { reason: "mutable closure argument without a place" }
+                }
+                _ => ()
+            }
+        }
         set(mut out, reg(p, dst))
         out.push_bytes([0x0c, 1, 0x0b])
     }

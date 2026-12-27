@@ -8,31 +8,136 @@ priv struct Shape {
     priv targets: Vec<u32> = []
     priv cell: bool = false
     priv starts: Vec<u64> = []
+    priv linear: bool = false
+    priv boxed_fields: Set<u64> = Set.new()
 }
 
 @derive(Eq, Hash, Copy)
 priv enum ShapeKey { Named(u32), Tuple(u32), Callable(u32) }
 
+@derive(Eq, Copy)
+priv enum HotOpKind {
+    BoxNew, TryBoxNew, BoxTake, BoxPut, TryBoxTake, TryBoxPut,
+    TryBoxClaim, BoxIntoInner, TryBoxIntoInner,
+}
+
+// Named heap type indices laid out once after `discover`, eliminating magic
+// offsets across sequences, immutability subtypes, mutable capture cells,
+// GC-native persistent boxes, and stackless continuation frames.
+priv struct HeapTypes {
+    priv shapes_count: u64 = 0
+    priv i64_arr: u64 = 0       // +0: array(mut i64), +1: desc
+    priv byte_arr: u64 = 0      // +0: array(mut i8), +1: $Bytes (sub), +2: $RoBytes (sub final), +3: $RwBytes (sub final)
+    priv ref_arr: u64 = 0       // +0: array(mut eqref), +1: desc
+    priv i32_arr: u64 = 0       // +0: array(mut i32), +1: desc
+    priv i16_arr: u64 = 0       // +0: array(mut i16), +1: desc
+    priv f32_arr: u64 = 0       // +0: array(mut f32), +1: desc
+    priv f64_arr: u64 = 0       // +0: array(mut f64), +1: desc
+    priv has_i64: bool = false
+    priv has_byte: bool = false
+    priv has_ref: bool = false
+    priv has_i32: bool = false
+    priv has_i16: bool = false
+    priv has_f32: bool = false
+    priv has_f64: bool = false
+    priv mut_cells: Map<u32, u64> = Map.new()
+    priv has_hot: bool = false
+    priv hot_slot: u64 = 0      // (struct (mut i32 state) (mut i64 gen) (mut i32 type_tag) (mut eqref val))
+    priv hot_table: u64 = 0     // (array (mut (ref null hot_slot)))
+    priv has_cont: bool = false
+    priv cont_frame: u64 = 0    // (sub (struct (field (ref null cont_frame)) (field i32)))
+    priv cont_ctx: u64 = 0      // (struct (mut i32 mode) (mut (ref null cont_frame) head) (mut i32 effect) (mut i64 reply_i64) (mut eqref reply_ref))
+    priv cont_session: u64 = 0  // (struct (mut i32 live) (i32 export_id) (i32 effect) (mut (ref null cont_frame) head) (mut i64 res_i64) (mut eqref res_ref))
+    priv cont_site_types: Vec<u64> = []
+    priv total: u64 = 0
+}
+
 priv struct Plan {
     priv locals: Locals = Locals {}
     priv shapes: Map<ShapeKey, Shape> = Map.new()
+    priv heaps: HeapTypes = HeapTypes {}
+    priv data: DataPool = DataPool {}
     priv imports: Map<str, compiler.CSignature> = Map.new()
     priv copies: Map<u32, u64> = Map.new()
     priv functions: Map<u32, u64> = Map.new()
-    priv sequences: bool = false
-    priv references: bool = false
+    priv hot_ops: Map<u32, HotOpKind> = Map.new()
+    priv mut_capture_slots: Map<u32, Set<u32>> = Map.new()
+    priv mut_capture_params: Map<u32, Set<u32>> = Map.new()
+    priv has_floats: bool = false
     priv projected: bool = false
-    priv narrow_words: bool = false
     priv packets: bool = false
+    priv cont: ContPlan = ContPlan {}
+    // Global indices allocated in section 6 (when needed).
+    priv g_hot_table: u64 = 0
+    priv g_hot_gen: u64 = 0
+    priv g_active_ctx: u64 = 0
+    priv g_live_conts: u64 = 0
+    priv global_count: u64 = 0
+}
+
+// Native WasmGC stackless continuation plan (populated in cont.blood).
+priv struct ContSiteSpec {
+    priv block_idx: u64 = 0
+    priv inst_idx: u64 = 0
+    priv state_id: u32 = 0
+    priv global_site_idx: u64 = 0
+    priv type_idx: u64 = 0
+    priv live_locals: Vec<u64> = []
+    priv live_types: Vec<u32> = []
+    priv live_boxed: Vec<bool> = []
+    priv is_host: bool = false
+    priv has_interrupt_take: bool = false
+}
+
+priv struct ContFnSpec {
+    priv fn_def: u32 = 0
+    priv locals: Locals = Locals {}
+    priv sites: Vec<ContSiteSpec> = []
+}
+
+priv struct ContExportSpec {
+    priv row_idx: u64 = 0
+    priv fn_def: u32 = 0
+    priv fn_id: u64 = 0
+    priv name: str = ""
+    priv export_id: u32 = 0
+}
+
+priv struct ContPlan {
+    priv active: bool = false
+    priv suspending_defs: Set<u32> = Set.new()
+    priv fn_specs: Map<u32, ContFnSpec> = Map.new()
+    priv resumable_exports: Vec<ContExportSpec> = []
+}
+
+priv fn heap_byte_base(p: Plan) -> u64 { p.heaps.byte_arr + 1 }
+priv fn heap_byte_ro(p: Plan) -> u64 { p.heaps.byte_arr + 2 }
+priv fn heap_byte_rw(p: Plan) -> u64 { p.heaps.byte_arr + 3 }
+
+priv fn scalar_wasm_ty(s: compiler.BirScalar) -> u8 fails { compiler.BodyGap } {
+    match s {
+        .F32 => 0x7d
+        .F64 => 0x7c
+        .F16 => fail compiler.BodyGap { reason: "f16 floating point" }
+        .I64 | .U64 => 0x7e
+        .I8 | .U8 | .I16 | .U16 | .I32 | .U32 => 0x7f
+    }
+}
+
+priv fn is_float_ty(m: compiler.BirModule, ty: u32) -> bool {
+    match m.types[base_type(m, ty)] {
+        .Scalar { scalar: .F32 } | .Scalar { scalar: .F64 } => true
+        _ => false
+    }
 }
 
 // Accept heap budgets only when the whole direct call graph stays scalar.
 // Every allocation in this backend produces a reference, and imports can
 // allocate outside that graph.
-priv fn check_allocation_free(m: compiler.BirModule, root: u32) fails { compiler.BodyGap } {
+priv fn check_allocation_free(m: compiler.BirModule, hot_defs: Map<u32, HotOpKind>, root: u32) fails { compiler.BodyGap } {
     let roots = Set.new<u32>()
     let _ = roots.insert(root)
-    for i in reachable(m, roots)? {
+    for i in reachable(m, roots, hot_defs)? {
         let f = m.functions[i].function
         for slot in f.slots {
             if value_type(m, slot.ty)? == 0x6d { fail compiler.BodyGap { reason: "unproved allocation budget" } }
@@ -48,19 +153,119 @@ priv fn check_allocation_free(m: compiler.BirModule, root: u32) fails { compiler
     }
 }
 
-priv fn discover(m: compiler.BirModule, rows: Vec<u64>) -> Plan fails { compiler.BodyGap } {
+priv fn matches_qualified(name: str, base: str) -> bool {
+    name == base || (name.len() > base.len() && name.starts_with(base) && name.byte(base.len()) == 35u8)
+}
+
+priv fn hot_op_kind_name(name: str) -> Option<HotOpKind> {
+    if matches_qualified(name, "std.hot.box_new") || matches_qualified(name, "std.hot.box_new_shared") { return .Some(.BoxNew) }
+    if matches_qualified(name, "std.hot.try_box_new") || matches_qualified(name, "std.hot.try_box_new_shared") { return .Some(.TryBoxNew) }
+    if matches_qualified(name, "std.hot.box_take") { return .Some(.BoxTake) }
+    if matches_qualified(name, "std.hot.box_put") { return .Some(.BoxPut) }
+    if matches_qualified(name, "std.hot.try_box_take") { return .Some(.TryBoxTake) }
+    if matches_qualified(name, "std.hot.try_box_put") { return .Some(.TryBoxPut) }
+    if matches_qualified(name, "std.hot.try_box_claim") { return .Some(.TryBoxClaim) }
+    if matches_qualified(name, "std.hot.box_into_inner") { return .Some(.BoxIntoInner) }
+    if matches_qualified(name, "std.hot.try_box_into_inner") { return .Some(.TryBoxIntoInner) }
+    .None
+}
+
+priv fn hot_op_kind_for(m: compiler.BirModule, hot_defs: Map<u32, HotOpKind>, def: u32) -> Option<HotOpKind> {
+    if hot_defs.get_cloned(def) is .Some(k) { return .Some(k) }
+    for n in m.names {
+        if n.def != def { continue }
+        if hot_op_kind_name(n.name) is .Some(k) { return .Some(k) }
+    }
+    .None
+}
+
+priv fn hot_enum_variant_field(m: compiler.BirModule, enum_ty: u32, vname: str) -> Option<u32> {
+    let .Enum { def } = m.types[base_type(m, enum_ty)] else { return .None }
+    for e in m.enums {
+        if e.def != def { continue }
+        for v in e.variants {
+            if v.name == vname && !v.fields.is_empty() { return .Some(v.fields[0].ty) }
+        }
+    }
+    .None
+}
+
+priv fn hot_payload_ty(m: compiler.BirModule, hk: HotOpKind, f: compiler.BirFunction) -> Option<u32> {
+    match hk {
+        .BoxNew | .TryBoxNew => if !f.params.is_empty() { .Some(f.params[0].ty) } else { .None }
+        .BoxPut | .TryBoxPut => if f.params.len() >= 2 { .Some(f.params[1].ty) } else { .None }
+        .BoxTake | .BoxIntoInner => .Some(f.return_type)
+        .TryBoxTake | .TryBoxIntoInner => hot_enum_variant_field(m, f.return_type, "Some")
+        .TryBoxClaim => hot_enum_variant_field(m, f.return_type, "Claimed")
+    }
+}
+
+priv fn is_boxed_param(p: Plan, def: u32, slot: u32) -> bool {
+    if p.mut_capture_params.get_view(def) is .Some(s) { return s.contains(slot) }
+    false
+}
+
+priv fn is_boxed_slot(p: Plan, def: u32, slot: u32) -> bool {
+    if is_boxed_param(p, def, slot) { return true }
+    if p.mut_capture_slots.get_view(def) is .Some(s) { return s.contains(slot) }
+    false
+}
+
+priv fn canonical_bir_ty(m: compiler.BirModule, ty: u32) -> u32 {
+    let target = base_type(m, ty).to_u32()
+    for i in 0..m.types.len() {
+        let cand = i.to_u32()
+        if compiler.same_bir_ty(m, target, cand) { return cand }
+    }
+    target
+}
+
+priv fn mut_cell_type_id(m: compiler.BirModule, p: Plan, ty: u32) -> u64 fails { compiler.BodyGap } {
+    let ct = canonical_bir_ty(m, ty)
+    p.heaps.mut_cells.get(ct) ?? fail compiler.BodyGap { reason: "missing mutable cell type $ty" }
+}
+
+priv fn mark_sequence_elem(m: compiler.BirModule, mut p: Plan, elem: u32, mut pending: Vec<u32>) fails { compiler.BodyGap } {
+    match m.types[base_type(m, elem)] {
+        .Scalar { scalar: .I64 } | .Scalar { scalar: .U64 } => { p.heaps.has_i64 = true }
+        .Scalar { scalar: .U8 } | .Scalar { scalar: .I8 } | .Bool => { p.heaps.has_byte = true }
+        .Scalar { scalar: .U16 } | .Scalar { scalar: .I16 } => { p.heaps.has_i16 = true }
+        .Unit | .Scalar { scalar: .U32 } | .Scalar { scalar: .I32 } => { p.heaps.has_i32 = true }
+        .Scalar { scalar: .F32 } => { p.heaps.has_f32 = true; p.has_floats = true }
+        .Scalar { scalar: .F64 } => { p.heaps.has_f64 = true; p.has_floats = true }
+        .Slice | .Buf | .Array | .Str | .Struct | .Enum | .Tuple | .Closure | .Fn => {
+            p.heaps.has_ref = true
+            pending.push(elem)
+        }
+        _ => fail compiler.BodyGap { reason: "unsupported buffer element $elem" }
+    }
+}
+
+priv fn discover(m: compiler.BirModule, rows: Vec<u64>, hot_defs: Map<u32, HotOpKind>) -> Plan fails { compiler.BodyGap } {
     let p = Plan {}
     let copies: Vec<u32> = []
     let pending: Vec<u32> = []
+    let mut_cell_types: Vec<u32> = []
     for i in rows {
+        let def = m.functions[i].def
         let f = m.functions[i].function
+        if hot_op_kind_for(m, hot_defs, def) is .Some(hk) {
+            p.hot_ops.insert(def, hk)
+            p.heaps.has_hot = true
+            for param in f.params { pending.push(param.ty) }
+            pending.push(f.return_type)
+            if hot_payload_ty(m, hk, f) is .Some(pt) {
+                pending.push(pt)
+                if value_type(m, pt)? != 0x6d { mut_cell_types.push(pt) }
+            }
+            continue
+        }
         if f.uses_arena || f.signal_safe { fail compiler.BodyGap { reason: "arenas and signal handlers are unsupported" } }
         if f.budget is .Some(budget) {
             if budget.runtime || budget.max_steps.is_some() || budget.max_buffer_copies.is_some() {
                 fail compiler.BodyGap { reason: "unsupported runtime or work budget" }
             }
-            let def = m.functions[i].def
-            check_allocation_free(m, def) catch {
+            check_allocation_free(m, hot_defs, def) catch {
                 compiler.BodyGap { reason } => {
                     for n in m.names {
                         if n.def == def { fail compiler.BodyGap { reason: "${n.name}: $reason" } }
@@ -80,38 +285,89 @@ priv fn discover(m: compiler.BirModule, rows: Vec<u64>) -> Plan fails { compiler
                     _ => ()
                 }
                 match inst.op {
-                    .MakeFn { dst, code, captures } => add_target(m, mut p, f, dst, code, [f.reg_types[r.to_u64()] for r in captures])
+                    .MakeArrayRepeat { elem_ty, .. } | .BufFilled { elem_ty, .. } => {
+                        if owns_buffer(m, elem_ty)? { copies.push(elem_ty) }
+                    }
+                    .MakeFn { dst, code, captures } => add_target(m, mut p, f, dst, code, [f.reg_types[r.to_u64()] for r in captures], [])
                     .MakeStackFn { dst, code, captures } => {
                         let fields: Vec<u32> = []
-                        for arg in captures {
-                            match arg {
-                                .ByPlace { convention: .Inout, .. } | .ByValue { convention: .Inout, .. } => fail compiler.BodyGap { reason: "mutable closure capture" }
+                        let boxed_pos: Vec<u64> = []
+                        let callee_idx_opt: Option<u64> = for ri in 0..m.functions.len() {
+                            if m.functions[ri].def == code { break .Some(ri) }
+                        } else { .None }
+                        let explicit_n: u64 = match callee_idx_opt {
+                            .Some(ci_idx) => {
+                                let cf = m.functions[ci_idx].function
+                                if cf.params.len() >= captures.len() { cf.params.len() - captures.len() } else { 0 }
+                            }
+                            .None => 0
+                        }
+                        for ci in 0..captures.len() {
+                            match captures[ci] {
+                                .ByPlace { place, convention: .Inout } => {
+                                    if !place.projections.is_empty() {
+                                        fail compiler.BodyGap { reason: "projected mutable closure capture" }
+                                    }
+                                    let slot_ty = f.slots[place.root.to_u64()].ty
+                                    let slots = p.mut_capture_slots.get_cloned(def) ?? Set.new<u32>()
+                                    let _ = slots.insert(place.root)
+                                    p.mut_capture_slots.insert(def, slots)
+                                    if callee_idx_opt is .Some(ci_idx) {
+                                        let cf = m.functions[ci_idx].function
+                                        if explicit_n + ci < cf.params.len() {
+                                            let cparams = p.mut_capture_params.get_cloned(code) ?? Set.new<u32>()
+                                            let _ = cparams.insert(cf.params[explicit_n + ci].slot)
+                                            p.mut_capture_params.insert(code, cparams)
+                                        }
+                                    }
+                                    mut_cell_types.push(slot_ty)
+                                    boxed_pos.push(fields.len())
+                                    fields.push(slot_ty)
+                                }
+                                .ByValue { convention: .Inout, .. } => fail compiler.BodyGap { reason: "by-value mutable closure capture" }
                                 .ByPlace { place, .. } => fields.push(compiler.place_ty(f, place))
                                 .ByValue { reg: r, .. } => fields.push(f.reg_types[r.to_u64()])
                             }
                         }
-                        add_target(m, mut p, f, dst, code, fields)
+                        add_target(m, mut p, f, dst, code, fields, boxed_pos)
+                    }
+                    .LoadConstDef { def_hash, .. } => {
+                        discover_const_types(m, def_hash, mut pending)
+                    }
+                    .BufPushWithinCap { enum_hash, .. } => {
+                        if !p.shapes.contains(.Named(enum_hash)) {
+                            let shape = shape_for(m, enum_hash)?
+                            for t in shape.fields { pending.push(t) }
+                            p.shapes.insert(.Named(enum_hash), shape)
+                        }
+                    }
+                    .CarryArith { dst, .. } => {
+                        pending.push(f.reg_types[dst.to_u64()])
                     }
                     _ => ()
                 }
-                if inst.op is .SwapPlaces || inst.op is .StrPush || (inst.op is .StorePlace { place, .. } && !place.projections.is_empty()) { p.projected = true }
-                if inst.op is .Call { args, .. } {
-                    for arg in args {
-                        if arg is .ByPlace { place, convention: .Inout } && !place.projections.is_empty() { p.projected = true }
+                if inst.op is .SwapPlaces || inst.op is .StrPush || inst.op is .BufPushWithinCap || inst.op is .MakeArrayRepeat || inst.op is .BufFilled || inst.op is .CarryArith || inst.op is .Crc32Ieee || (inst.op is .StorePlace { place, .. } && !place.projections.is_empty()) { p.projected = true }
+                match inst.op {
+                    .Call { args, .. } | .CallFn { args, .. } => {
+                        for arg in args {
+                            if arg is .ByPlace { place, convention: .Inout } && !place.projections.is_empty() { p.projected = true }
+                        }
                     }
+                    _ => ()
                 }
                 if inst.op is .CCall { sig, args, .. } {
-                    if sig.may_suspend { fail compiler.BodyGap { reason: "resumable @suspend import ${sig.symbol} is unsupported on wasmgc" } }
                     if !(sig.kind is .Plain) || sig.errno || sig.variadic_from is .Some || !sig.callbacks.is_empty() { fail compiler.BodyGap { reason: "unsupported import ${sig.symbol}" } }
-                    if packet_import(sig) {
+                    if sig.params.any(|param| param is .Slice) {
                         for arg in args {
                             let ty = match arg {
                                 .ByPlace { place, .. } => compiler.place_ty(f, place)
                                 .ByValue { reg: r, .. } => f.reg_types[r.to_u64()]
                             }
-                            if !byte_slice(m, ty) { fail compiler.BodyGap { reason: "expected a byte slice in ${sig.symbol}" } }
+                            if byte_slice(m, ty) || m.types[base_type(m, ty)] is .Str || (m.types[base_type(m, ty)] is .Buf { elem } && is_byte(m, elem)) {
+                                p.packets = true
+                                p.heaps.has_byte = true
+                            }
                         }
-                        p.packets = true
                     }
                     if p.imports.get_view(sig.symbol) is .Some(prev) {
                         if signature(prev)?.view().eq(signature(sig)?.view()) { continue }
@@ -128,22 +384,17 @@ priv fn discover(m: compiler.BirModule, rows: Vec<u64>) -> Plan fails { compiler
         let ty = pending.pop() ?? break
         if !seen.insert(ty) { continue }
         match m.types[ty.to_u64()] {
-            .View { elem } => pending.push(elem)
-            .Str => p.sequences = true
-            .Simd { lane: .U8, .. } | .Simd { lane: .I8, .. } => p.sequences = true
-            .Simd { lane: .U16, .. } | .Simd { lane: .I16, .. } | .Simd { lane: .U32, .. } => { p.narrow_words = true; p.sequences = true }
+            .View { elem } | .Mut { elem } => pending.push(elem)
+            .Str => { p.heaps.has_byte = true }
+            .Scalar { scalar: .F32 } | .Scalar { scalar: .F64 } => { p.has_floats = true }
+            .Simd { lane: .U8, .. } | .Simd { lane: .I8, .. } => { p.heaps.has_byte = true }
+            .Simd { lane: .U16, .. } | .Simd { lane: .I16, .. } | .Simd { lane: .U32, .. } => { p.heaps.has_i32 = true; p.heaps.has_byte = true }
             .Tuple { items } => {
                 for item in items { pending.push(item) }
                 p.shapes.insert(.Tuple(ty), Shape { fields: items.clone() })
             }
             .Buf { elem } | .Slice { elem } | .Array { elem, .. } => {
-                let id = element_array(m, p, elem)?
-                if id == p.shapes.len() + 4 {
-                    p.references = true
-                    pending.push(elem)
-                }
-                if id == p.shapes.len() + 6 { p.narrow_words = true }
-                p.sequences = true
+                mark_sequence_elem(m, mut p, elem, mut pending)?
             }
             .Struct { def } | .Enum { def } => {
                 if p.shapes.contains(.Named(def)) { continue }
@@ -153,16 +404,79 @@ priv fn discover(m: compiler.BirModule, rows: Vec<u64>) -> Plan fails { compiler
             }
             .Closure | .Fn | .Unit | .Bool | .Scalar => ()
             .Simd => fail compiler.BodyGap { reason: "unsupported SIMD type $ty" }
-            .Mut => fail compiler.BodyGap { reason: "unsupported mutable reference $ty" }
             .RuntimeCell => fail compiler.BodyGap { reason: "unsupported runtime cell $ty" }
+        }
+    }
+    // Ensure mut_cell_types are registered once under their canonical type id.
+    if !mut_cell_types.is_empty() || p.has_floats { p.projected = true }
+    for ct in mut_cell_types {
+        let canon = canonical_bir_ty(m, ct)
+        if !p.heaps.mut_cells.contains(canon) {
+            p.heaps.mut_cells.insert(canon, 0)
         }
     }
     plan_copies(m, mut p, copies)?
     p
 }
 
-// Sharing an immutable tree is invisible. A copied vector must never see
-// later appends to its source, including through a containing record.
+priv fn discover_const_types(m: compiler.BirModule, def_hash: u32, mut pending: Vec<u32>) {
+    for c in m.consts {
+        if c.def != def_hash { continue }
+        let .Some(n) = c.value else { return }
+        discover_baked_node(m, n, mut pending)
+        return
+    }
+}
+
+priv fn discover_baked_node(m: compiler.BirModule, idx: u32, mut pending: Vec<u32>) {
+    if idx.to_u64() >= m.baked.len() { return }
+    match m.baked[idx.to_u64()] {
+        .Struct { fields, .. } | .Enum { fields, .. } => {
+            for f in fields { discover_baked_node(m, f.value, mut pending) }
+        }
+        .Tuple { items } | .Array { items } => {
+            for it in items { discover_baked_node(m, it, mut pending) }
+        }
+        _ => ()
+    }
+}
+
+priv fn layout_heaps(mut p: Plan) {
+    let next = p.shapes.len()
+    p.heaps.shapes_count = p.shapes.len()
+    if p.heaps.has_i64 { p.heaps.i64_arr = next; next += 2 }
+    if p.heaps.has_byte { p.heaps.byte_arr = next; next += 4 } // arr, $Bytes, $RoBytes, $RwBytes
+    if p.heaps.has_ref { p.heaps.ref_arr = next; next += 2 }
+    if p.heaps.has_i32 { p.heaps.i32_arr = next; next += 2 }
+    if p.heaps.has_i16 { p.heaps.i16_arr = next; next += 2 }
+    if p.heaps.has_f32 { p.heaps.f32_arr = next; next += 2 }
+    if p.heaps.has_f64 { p.heaps.f64_arr = next; next += 2 }
+    let cell_keys: Vec<u32> = [k for k in p.heaps.mut_cells.keys_view()]
+    for ct in cell_keys {
+        p.heaps.mut_cells.insert(ct, next)
+        next += 1
+    }
+    if p.heaps.has_hot {
+        p.heaps.hot_slot = next
+        p.heaps.hot_table = next + 1
+        next += 2
+    }
+    if p.heaps.has_cont {
+        p.heaps.cont_frame = next
+        p.heaps.cont_ctx = next + 1
+        p.heaps.cont_session = next + 2
+        next += 3
+        let n_sites = p.heaps.cont_site_types.len()
+        for k in 0..n_sites {
+            p.heaps.cont_site_types[k] = next
+            next += 1
+        }
+    }
+    p.heaps.total = next
+}
+
+// Sharing an immutable tree is invisible. A copied vector, array, SIMD value,
+// or interior-mutable Cell must never alias its source after copy.
 priv fn owns_buffer(m: compiler.BirModule, ty: u32) -> bool fails { compiler.BodyGap } {
     let pending: Vec<u32> = [ty]
     let seen = Set.new<u32>()
@@ -174,6 +488,7 @@ priv fn owns_buffer(m: compiler.BirModule, ty: u32) -> bool fails { compiler.Bod
             .Tuple { items } => for field_ty in items { pending.push(field_ty) }
             .Struct { def } | .Enum { def } => {
                 let shape = shape_for(m, def)?
+                if shape.cell { return true }
                 for field_ty in shape.fields { pending.push(field_ty) }
             }
             _ => ()
@@ -185,16 +500,17 @@ priv fn owns_buffer(m: compiler.BirModule, ty: u32) -> bool fails { compiler.Bod
 priv fn shape_for(m: compiler.BirModule, def: u32) -> Shape fails { compiler.BodyGap } {
     for s in m.structs {
         if s.def == def {
-            // Private GC objects preserve logical fields. BIR layout queries
-            // still use the target ABI and no record crosses FFI by value.
-            if s.linear || (s.interior_mut && s.fields.len() != 1) || s.repr is .Union { fail compiler.BodyGap { reason: "unsupported resource, union or interior mutability" } }
-            return Shape { cell: s.interior_mut, fields: [f.ty for f in s.fields] }
+            // Private GC objects preserve logical fields, including `linear` handles
+            // (whose single-use / cancel teardown is enforced by ownership & Interrupt CFG).
+            if (s.interior_mut && s.fields.len() != 1) || s.repr is .Union {
+                fail compiler.BodyGap { reason: "unsupported union or multi-field interior mutability" }
+            }
+            return Shape { cell: s.interior_mut, linear: s.linear, fields: [f.ty for f in s.fields] }
         }
     }
     for e in m.enums {
         if e.def != def { continue }
-        if e.linear { fail compiler.BodyGap { reason: "unsupported linear enum" } }
-        let shape = Shape {}
+        let shape = Shape { linear: e.linear }
         for variant in e.variants {
             shape.starts.push(shape.fields.len())
             for f in variant.fields { shape.fields.push(f.ty) }
@@ -205,46 +521,75 @@ priv fn shape_for(m: compiler.BirModule, def: u32) -> Shape fails { compiler.Bod
 }
 
 priv fn integer(s: compiler.BirScalar) -> u8 fails { compiler.BodyGap } {
-    if compiler.is_float(s) { fail compiler.BodyGap { reason: "floating point" } }
+    if compiler.is_float(s) { fail compiler.BodyGap { reason: "floating point where integer expected" } }
     if compiler.bit_width(s) == 64 { 0x7e } else { 0x7f }
 }
 
 priv fn base_type(m: compiler.BirModule, ty: u32) -> u64 {
     let i = ty.to_u64()
-    while m.types[i] is .View { elem } { i = elem.to_u64() }
+    loop {
+        match m.types[i] {
+            .View { elem } | .Mut { elem } => { i = elem.to_u64() }
+            _ => break
+        }
+    }
     i
 }
 
 priv fn value_type(m: compiler.BirModule, ty: u32) -> u8 fails { compiler.BodyGap } {
     match m.types[base_type(m, ty)] {
-        .Scalar { scalar } => integer(scalar)?
+        .Scalar { scalar } => scalar_wasm_ty(scalar)?
         .Bool | .Unit => 0x7f
         .Struct | .Enum | .Tuple | .Buf | .Str | .Slice | .Array | .Simd | .Closure | .Fn => 0x6d
         _ => fail compiler.BodyGap { reason: "unsupported BIR type $ty" }
     }
 }
 
+priv fn c_param_wasm_ty(c: compiler.CParam, sym: str) -> u8 fails { compiler.BodyGap } {
+    match c {
+        .Int { scalar } => boundary(scalar)?
+        .Float { scalar } => scalar_wasm_ty(scalar)?
+        .Slice { .. } => 0x6d
+        _ => fail compiler.BodyGap { reason: "unsupported host parameter in $sym" }
+    }
+}
+
+priv fn c_ret_wasm_ty(c: compiler.CRet, sym: str) -> Option<u8> fails { compiler.BodyGap } {
+    match c {
+        .Void => .None
+        .Int { scalar } => .Some(boundary(scalar)?)
+        .Float { scalar } => .Some(scalar_wasm_ty(scalar)?)
+        _ => fail compiler.BodyGap { reason: "unsupported host return in $sym" }
+    }
+}
+
 priv fn signature(sig: compiler.CSignature) -> binfmt.ByteSink fails { compiler.BodyGap } {
     let out = binfmt.ByteSink.new()
-    if packet_import(sig) {
-        out.push_bytes([0x60, 2, 0x6d, 0x6d, 1, 0x7f])
-        return out
-    }
     out.push_u8(0x60)
     index(mut out, sig.params.len())
     for param in sig.params {
-        let .Int { scalar } = param else { fail compiler.BodyGap { reason: "non-integer parameter to ${sig.symbol}" } }
-        out.push_u8(boundary(scalar)?)
+        out.push_u8(c_param_wasm_ty(param, sig.symbol)?)
     }
-    let .Int { scalar } = sig.ret else { fail compiler.BodyGap { reason: "non-integer result from ${sig.symbol}" } }
-    out.push_u8(1)
-    out.push_u8(boundary(scalar)?)
+    match c_ret_wasm_ty(sig.ret, sig.symbol)? {
+        .Some(rt) => { out.push_u8(1); out.push_u8(rt) }
+        .None => out.push_u8(0)
+    }
     out
 }
 
 priv fn boundary(s: compiler.BirScalar) -> u8 fails { compiler.BodyGap } {
+    if compiler.is_float(s) { return scalar_wasm_ty(s)? }
     if compiler.bit_width(s) < 32 { fail compiler.BodyGap { reason: "narrow integer in host signature" } }
     integer(s)?
+}
+
+priv fn is_boundary_byte_ty(m: compiler.BirModule, ty: u32) -> bool {
+    let b = base_type(m, ty)
+    match m.types[b] {
+        .Str => true
+        .Slice { elem } | .Buf { elem } => is_byte(m, elem)
+        _ => false
+    }
 }
 
 priv fn heap_type(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, ty: u32) fails { compiler.BodyGap } {
@@ -268,9 +613,23 @@ priv fn null_value(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, ty:
     heap_type(mut out, m, p, ty)?
 }
 
+priv fn default_value(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, ty: u32) fails { compiler.BodyGap } {
+    match value_type(m, ty)? {
+        0x6d => null_value(mut out, m, p, ty)?
+        0x7e => constant(mut out, 0, true)
+        0x7d => constant_f32(mut out, 0)
+        0x7c => constant_f64(mut out, 0)
+        _ => constant(mut out, 0, false)
+    }
+}
+
 priv fn parameter(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, ty: u32, exported: bool) fails { compiler.BodyGap } {
     if exported {
-        let .Scalar { scalar } = m.types[ty.to_u64()] else { fail compiler.BodyGap { reason: "exports require integers or a byte slice pair returning i32" } }
-        out.push_u8(boundary(scalar)?)
+        match m.types[base_type(m, ty)] {
+            .Scalar { scalar } => out.push_u8(boundary(scalar)?)
+            .Bool | .Unit => out.push_u8(0x7f)
+            .Str | .Slice { .. } | .Buf { .. } if is_boundary_byte_ty(m, ty) => out.push_u8(0x6d)
+            _ => fail compiler.BodyGap { reason: "exports require scalars, bool, unit, or byte slices/strings/buffers" }
+        }
     } else { write_type(mut out, m, p, ty)? }
 }
