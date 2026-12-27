@@ -298,9 +298,37 @@ priv fn null_value(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, ty:
     heap_type(mut out, m, p, ty)?
 }
 
+// Expose a plain record by its concrete GC type. The host can retain it
+// across a suspension but cannot rely on a C layout. Wasm types are
+// structural, so admit only words for which every bit pattern is valid.
+// Never let the host manufacture a private, linear or mutable capability.
+priv fn check_frame(m: compiler.BirModule, def: u32) fails { compiler.BodyGap } {
+    for s in m.structs {
+        if s.def != def { continue }
+        if !(s.repr is .C) || s.linear || s.interior_mut || s.fields.is_empty() { break }
+        for range in s.field_ranges {
+            if range.is_some() { fail compiler.BodyGap { reason: "restricted field in managed export" } }
+        }
+        for field in s.fields {
+            let .Scalar { scalar } = m.types[field.ty.to_u64()] else {
+                fail compiler.BodyGap { reason: "managed export field must be an integer word" }
+            }
+            if field.private { fail compiler.BodyGap { reason: "private field in managed export" } }
+            let _ = boundary(scalar)?
+        }
+        return
+    }
+    fail compiler.BodyGap { reason: "managed record exports require plain @repr(C) records" }
+}
+
 priv fn parameter(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, ty: u32, exported: bool) fails { compiler.BodyGap } {
     if exported && !host_value(m, p, ty) {
-        let .Scalar { scalar } = m.types[ty.to_u64()] else { fail compiler.BodyGap { reason: "exports require integers or a byte slice pair returning i32" } }
+        if m.types[ty.to_u64()] is .Struct { def } {
+            check_frame(m, def)?
+            write_type(mut out, m, p, ty)?
+            return
+        }
+        let .Scalar { scalar } = m.types[ty.to_u64()] else { fail compiler.BodyGap { reason: "unsupported WasmGC export type" } }
         out.push_u8(boundary(scalar)?)
     } else { write_type(mut out, m, p, ty)? }
 }

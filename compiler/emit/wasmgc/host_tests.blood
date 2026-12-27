@@ -32,3 +32,33 @@ test "host references and integer words have distinct import signatures" {
     sig.params[0] = .Handle { nullable: true }
     assert (try signature(sig)) is .Err
 }
+
+test "only plain C records of public full-width words can leave as managed frames" {
+    let m = compiler.empty_module()
+    m.types = [.Scalar { scalar: .U64 }, .Struct { def: 1 }, .Scalar { scalar: .U8 }]
+    m.structs.push(compiler.BirStructDef {
+        def: 1, repr: .C { nopad: false }, fields: [compiler.BirField { name: "count", ty: 0 }], field_ranges: [.None],
+    })
+    let p = Plan {}
+    p.shapes.insert(.Named(1), shape_for(m, 1)?)
+    let out = binfmt.ByteSink.new()
+    parameter(mut out, m, p, 1, true)?
+    assert out.view().eq([0x63u8, 0])
+    m.structs[0].linear = true
+    assert (try parameter(mut out, m, p, 1, true)) is .Err
+    m.structs[0].linear = false
+    m.structs[0].interior_mut = true
+    assert (try parameter(mut out, m, p, 1, true)) is .Err
+    m.structs[0].interior_mut = false
+    m.structs[0].fields[0].private = true
+    assert (try parameter(mut out, m, p, 1, true)) is .Err
+    m.structs[0].fields[0].private = false
+    m.structs[0].fields[0].ty = 2
+    assert (try parameter(mut out, m, p, 1, true)) is .Err
+    m.structs[0].fields[0].ty = 0
+    m.structs[0].field_ranges[0] = .Some(compiler.WrappingRange { start: 1, end: 7 })
+    assert (try parameter(mut out, m, p, 1, true)) is .Err
+    m.structs[0].field_ranges[0] = .None
+    m.structs[0].repr = .Default
+    assert (try parameter(mut out, m, p, 1, true)) is .Err
+}

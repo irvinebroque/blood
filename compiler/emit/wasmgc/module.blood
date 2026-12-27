@@ -170,7 +170,7 @@ priv fn encode(m: compiler.BirModule, roots: Set<u32>, allow_imports: bool, entr
             blob(mut code, direct.view())
             continue
         }
-        let body = function_body(m, mut p, f, updates) catch {
+        let body = function_body(m, mut p, f, updates, exported) catch {
             compiler.BodyGap { reason } => {
                 for n in m.names {
                     if n.def == row.def { fail compiler.BodyGap { reason: "${n.name}: $reason" } }

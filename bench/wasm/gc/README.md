@@ -64,6 +64,22 @@ Nullable handles, wrapped ABI handles, arrays of direct handles and
 projected updates of direct handles are outside this subset. No guarantee
 of persistence across instances or processes follows from this representation.
 
+## Managed records across a suspension
+
+An exported function can return or receive a plain @repr(C) record of
+public 32-bit or 64-bit integer fields. On WasmGC the record crosses as
+a typed GC reference. No C memory layout is exposed. The host can retain
+it and pass it back after an await. Null traps before the function runs.
+Mutable cells, restricted fields, private fields, nested records and linear
+capabilities are excluded. Wasm heap types are structural. A host that
+needs one-shot resumption must check the issuing scope and consume each
+frame before re-entry.
+
+An explicit continuation can store its step and live words in this record.
+Blood code chooses where to save and resume. No stack is captured by the
+compiler in this mode. JSPI remains available for calls that suspend
+inside an ordinary Blood function.
+
 ## Host calls
 
 Imports and exports also accept 32-bit and 64-bit integer signatures or the byte

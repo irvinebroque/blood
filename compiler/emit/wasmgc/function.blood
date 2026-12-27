@@ -1,6 +1,6 @@
 namespace blood.wasmgc
 
-priv fn function_body(m: compiler.BirModule, mut p: Plan, f: compiler.BirFunction, updates: Vec<u32>) -> binfmt.ByteSink fails { compiler.BodyGap } {
+priv fn function_body(m: compiler.BirModule, mut p: Plan, f: compiler.BirFunction, updates: Vec<u32>, exported: bool) -> binfmt.ByteSink fails { compiler.BodyGap } {
     let out = binfmt.ByteSink.new()
     let cells = cell_handles(m, p, f)?
     p.locals = allocate_locals(m, f, cells, updates)?
@@ -14,7 +14,7 @@ priv fn function_body(m: compiler.BirModule, mut p: Plan, f: compiler.BirFunctio
     if p.projected { out.push_bytes([1, 0x7e]) }
     for i in 0..f.params.len() {
         get(mut out, i)
-        if f.export_name.is_some() && host_value(m, p, f.params[i].ty) { out.push_u8(0xd4) }
+        if exported && m.types[f.params[i].ty.to_u64()] is .Struct { out.push_u8(0xd4) }
         set(mut out, slot_id(p, f.params[i].slot))
     }
     let count = f.blocks.len()
