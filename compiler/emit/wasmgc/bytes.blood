@@ -1,6 +1,7 @@
 namespace blood.wasmgc
 
 priv fn element_array(m: compiler.BirModule, p: Plan, elem: u32) -> u64 fails { compiler.BodyGap } {
+    if host_value(m, p, elem) { fail compiler.BodyGap { reason: "array of host values" } }
     match m.types[base_type(m, elem)] {
         .Scalar { scalar: .I64 } | .Scalar { scalar: .U64 } => p.shapes.len()
         .Scalar { scalar: .U8 } | .Bool => p.shapes.len() + 2

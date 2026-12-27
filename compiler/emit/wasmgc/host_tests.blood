@@ -1,0 +1,34 @@
+namespace blood.wasmgc
+
+test "opaque handles are references only at a host boundary" {
+    let m = compiler.empty_module()
+    m.types = [.Scalar { scalar: .U64 }, .Struct { def: 1 }, .Struct { def: 2 }]
+    m.structs.push(compiler.BirStructDef {
+        def: 1, repr: .Transparent, fields: [compiler.BirField { name: "raw", ty: 0, private: true }], field_ranges: [.None],
+    })
+    m.structs.push(compiler.BirStructDef {
+        def: 2, repr: .Transparent, fields: [compiler.BirField { name: "raw", ty: 0 }], field_ranges: [.None],
+    })
+    let p = Plan {}
+    assert !host_value(m, p, 1)
+    require_host(m, mut p, 1)?
+    assert host_value(m, p, 1)
+    assert (try require_host(m, mut p, 0)) is .Err
+    assert (try require_host(m, mut p, 2)) is .Err
+    assert (try shape_index(p, 1)) is .Err
+    assert (try element_array(m, p, 1)) is .Err
+    let out = binfmt.ByteSink.new()
+    parameter(mut out, m, p, 1, true)?
+    assert out.view().eq([0x6fu8])
+    assert (try parameter(mut out, m, p, 2, true)) is .Err
+}
+
+test "host references and integer words have distinct import signatures" {
+    let sig = compiler.CSignature {
+        symbol: "dispatch", kind: .Plain, params: [.Handle { nullable: false }, .Int { scalar: .U64 }],
+        ret: .Handle { nullable: false }, errno: false, variadic_from: .None, callbacks: [],
+    }
+    assert signature(sig)?.view().eq([0x60u8, 2, 0x6f, 0x7e, 1, 0x6f])
+    sig.params[0] = .Handle { nullable: true }
+    assert (try signature(sig)) is .Err
+}

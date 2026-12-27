@@ -14,6 +14,7 @@ priv struct Shape {
 priv enum ShapeKey { Named(u32), Tuple(u32), Callable(u32) }
 
 priv struct Plan {
+    priv host: Set<u32> = Set.new()
     priv locals: Locals = Locals {}
     priv shapes: Map<ShapeKey, Shape> = Map.new()
     priv imports: Map<str, compiler.CSignature> = Map.new()
@@ -48,6 +49,23 @@ priv fn check_allocation_free(m: compiler.BirModule, root: u32) fails { compiler
     }
 }
 
+// A direct opaque FFI handle at a Wasm boundary carries an actual host
+// reference. It has no field layout to construct, project or reinterpret.
+priv fn register_host(m: compiler.BirModule, mut p: Plan, ty: u32) {
+    if m.types[ty.to_u64()] is .Struct { def } && compiler.classify_transparent_handle(m, def) is .Direct {
+        let _ = p.host.insert(def)
+    }
+}
+
+priv fn require_host(m: compiler.BirModule, mut p: Plan, ty: u32) fails { compiler.BodyGap } {
+    register_host(m, mut p, ty)
+    if !host_value(m, p, ty) { fail compiler.BodyGap { reason: "expected a direct non-null opaque host handle" } }
+}
+
+priv fn host_value(m: compiler.BirModule, p: Plan, ty: u32) -> bool {
+    m.types[base_type(m, ty)] is .Struct { def } && p.host.contains(def)
+}
+
 priv fn discover(m: compiler.BirModule, rows: Vec<u64>) -> Plan fails { compiler.BodyGap } {
     let p = Plan {}
     let copies: Vec<u32> = []
@@ -68,6 +86,10 @@ priv fn discover(m: compiler.BirModule, rows: Vec<u64>) -> Plan fails { compiler
                     fail compiler.BodyGap { reason }
                 }
             }
+        }
+        if f.export_name.is_some() {
+            register_host(m, mut p, f.return_type)
+            for param in f.params { register_host(m, mut p, param.ty) }
         }
         pending.push(f.return_type)
         for slot in f.slots { pending.push(slot.ty) }
@@ -100,18 +122,20 @@ priv fn discover(m: compiler.BirModule, rows: Vec<u64>) -> Plan fails { compiler
                         if arg is .ByPlace { place, convention: .Inout } && !place.projections.is_empty() { p.projected = true }
                     }
                 }
-                if inst.op is .CCall { sig, args, .. } {
+                if inst.op is .CCall { sig, args, dst, .. } {
                     if !(sig.kind is .Plain) || sig.errno || sig.variadic_from is .Some || !sig.callbacks.is_empty() { fail compiler.BodyGap { reason: "unsupported import ${sig.symbol}" } }
-                    if packet_import(sig) {
-                        for arg in args {
-                            let ty = match arg {
-                                .ByPlace { place, .. } => compiler.place_ty(f, place)
-                                .ByValue { reg: r, .. } => f.reg_types[r.to_u64()]
-                            }
-                            if !byte_slice(m, ty) { fail compiler.BodyGap { reason: "expected a byte slice in ${sig.symbol}" } }
+                    if args.len() != sig.params.len() { fail compiler.BodyGap { reason: "invalid import arguments" } }
+                    if sig.ret is .Handle { require_host(m, mut p, f.reg_types[dst.to_u64()])? }
+                    let packet = packet_import(sig)
+                    for i in 0..args.len() {
+                        let ty = match args[i] {
+                            .ByPlace { place, .. } => compiler.place_ty(f, place)
+                            .ByValue { reg: r, .. } => f.reg_types[r.to_u64()]
                         }
-                        p.packets = true
+                        if sig.params[i] is .Handle { require_host(m, mut p, ty)? }
+                        if packet && !byte_slice(m, ty) { fail compiler.BodyGap { reason: "expected a byte slice" } }
                     }
+                    if packet { p.packets = true }
                     if p.imports.get_view(sig.symbol) is .Some(prev) {
                         if signature(prev)?.view().eq(signature(sig)?.view()) { continue }
                         fail compiler.BodyGap { reason: "inconsistent import ${sig.symbol}" }
@@ -145,6 +169,7 @@ priv fn discover(m: compiler.BirModule, rows: Vec<u64>) -> Plan fails { compiler
                 p.sequences = true
             }
             .Struct { def } | .Enum { def } => {
+                if p.host.contains(def) { continue }
                 if p.shapes.contains(.Named(def)) { continue }
                 let shape = shape_for(m, def)?
                 for t in shape.fields { pending.push(t) }
@@ -234,9 +259,11 @@ priv fn signature(sig: compiler.CSignature) -> binfmt.ByteSink fails { compiler.
     out.push_u8(0x60)
     index(mut out, sig.params.len())
     for param in sig.params {
+        if param is .Handle { nullable: false } { out.push_u8(0x6f); continue }
         let .Int { scalar } = param else { fail compiler.BodyGap { reason: "non-integer parameter to ${sig.symbol}" } }
         out.push_u8(boundary(scalar)?)
     }
+    if sig.ret is .Handle { nullable: false } { out.push_bytes([1, 0x6f]); return out }
     let .Int { scalar } = sig.ret else { fail compiler.BodyGap { reason: "non-integer result from ${sig.symbol}" } }
     out.push_u8(1)
     out.push_u8(boundary(scalar)?)
@@ -258,6 +285,7 @@ priv fn heap_type(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, ty: 
 }
 
 priv fn write_type(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, ty: u32) fails { compiler.BodyGap } {
+    if host_value(m, p, ty) { out.push_u8(0x6f); return }
     if m.types[base_type(m, ty)] is .Struct || m.types[base_type(m, ty)] is .Enum || m.types[base_type(m, ty)] is .Tuple {
         out.push_u8(0x63)
         heap_type(mut out, m, p, ty)?
@@ -266,11 +294,12 @@ priv fn write_type(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, ty:
 
 priv fn null_value(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, ty: u32) fails { compiler.BodyGap } {
     out.push_u8(0xd0)
+    if host_value(m, p, ty) { out.push_u8(0x6f); return }
     heap_type(mut out, m, p, ty)?
 }
 
 priv fn parameter(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, ty: u32, exported: bool) fails { compiler.BodyGap } {
-    if exported {
+    if exported && !host_value(m, p, ty) {
         let .Scalar { scalar } = m.types[ty.to_u64()] else { fail compiler.BodyGap { reason: "exports require integers or a byte slice pair returning i32" } }
         out.push_u8(boundary(scalar)?)
     } else { write_type(mut out, m, p, ty)? }

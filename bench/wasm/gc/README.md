@@ -40,16 +40,33 @@ return their updated value as an extra internal Wasm result. Ownership and type
 checks run before emission. Failure branches stay in the generated control flow.
 A Wasm trap carries no Blood diagnostic payload in this backend.
 
-Unsupported operations fail the build. These include arbitrary C bindings, linear
-resources, exported mutable scalar parameters, arena allocation, floating point,
+Unsupported operations fail the build. These include arbitrary C bindings,
+exported mutable scalar parameters, arena allocation, floating point,
 repeated initialization with a mutable element and many standard library operations.
 Allocation budgets require a proof that the function and its direct and transitive
 callees use only scalars and no imports. Work and runtime budgets are unsupported.
 There is no automatic fallback to the linear-memory backend.
 
+## Host references
+
+On WasmGC, a direct opaque FFI handle (a transparent struct with a single
+private u64) used as an import or export parameter or result is an externref.
+The nominal Blood types still distinguish handles. No linear memory,
+pointer arithmetic or integer handle table is needed. Attempting to read or
+construct the raw field of such a type fails the build. A null argument
+traps before the export runs. A null import result traps after the call.
+Never retry an effect solely because of this trap.
+
+Use a linear wrapper for resources with a single consumer. A plain FFI
+handle alone does not enforce linear ownership. The host must check scope
+and kind at dispatch because JavaScript can supply arbitrary references.
+Nullable handles, wrapped ABI handles, arrays of direct handles and
+projected updates of direct handles are outside this subset. No guarantee
+of persistence across instances or processes follows from this representation.
+
 ## Host calls
 
-Imports and exports accept 32-bit and 64-bit integer signatures or the byte
+Imports and exports also accept 32-bit and 64-bit integer signatures or the byte
 packet signature `(input: [u8], mut output: [u8]) -> i32`. The latter becomes
 `(eqref, eqref) -> i32`. The host passes two distinct opaque GC objects and
 interprets the result according to the Blood function's own contract.

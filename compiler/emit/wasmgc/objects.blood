@@ -8,6 +8,7 @@ priv fn nominal(m: compiler.BirModule, ty: u32) -> u32 fails { compiler.BodyGap 
 }
 
 priv fn shape_index(p: Plan, def: u32) -> u64 fails { compiler.BodyGap } {
+    if p.host.contains(def) { fail compiler.BodyGap { reason: "opaque host value has no numeric representation" } }
     p.shapes.index_of_opt(.Named(def)) ?? fail compiler.BodyGap { reason: "missing heap type $def" }
 }
 
@@ -107,6 +108,7 @@ priv fn store(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compi
     }
     let ty = compiler.place_ty(f, place)
     let tmp = scratch(p)
+    if host_value(m, p, ty) { fail compiler.BodyGap { reason: "projected host value write" } }
     let value = tmp + match value_type(m, ty)? { 0x6d => 1u64, 0x7e => 3u64, _ => 2u64 }
     set(mut out, value)
     let prefix = compiler.BirPlace { root: place.root, projections: [] }
