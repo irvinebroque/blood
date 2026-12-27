@@ -365,6 +365,35 @@ priv fn fl_raw_taint(t: u8) -> u8 {
     if t >= TAINT_RAW_ADDR { t } else { TAINT_CLEAN }
 }
 
+priv fn fl_slot_base_taint(m: BirModule, cfg: FrameLayoutConfig, has_borrow_ty: bool, ty: u32) -> u8 {
+    if !has_borrow_ty { return TAINT_CLEAN }
+    if cfg.allow_param_borrows && ty.to_u64() < m.types.len()
+        && ((m.types[ty.to_u64()] is BirTypeNode.Slice) || (m.types[ty.to_u64()] is BirTypeNode.Closure))
+    {
+        return TAINT_CLEAN
+    }
+    TAINT_TYPED_BORROW
+}
+
+priv fn fl_enum_has_non_linear_variant(m: BirModule, memo: AbiMemo, ty_linear: [bool], ty: u32) -> bool {
+    let idx: u64 = ty.to_u64()
+    if idx >= m.types.len() { return false }
+    let BirTypeNode.Enum { def } = m.types[idx] else { return false }
+    let Option.Some(ei) = memo_enum_row(memo, def) else { return false }
+    let eu: u64 = ei.to_u64()
+    if eu >= m.enums.len() { return false }
+    let e = m.enums[eu]
+    if e.linear { return false }
+    for v in e.variants {
+        let has_lin: bool = for fd in v.fields {
+            let fu: u64 = fd.ty.to_u64()
+            if fu < ty_linear.len() && ty_linear[fu] { break true }
+        } else { false }
+        if !has_lin { return true }
+    }
+    false
+}
+
 priv fn fl_place_has_deref(place: BirPlace) -> bool {
     for p in place.projections {
         if p is BirProj.Deref { return true }
@@ -929,6 +958,7 @@ priv fn fl_step_forward_inst(
     nr: u64,
     slot_needs_drop: [bool],
     slot_is_linear: [bool],
+    slot_linear_droppable: [bool],
     slot_is_ref: [bool],
     slot_has_borrow_ty: [bool],
     slot_is_imut: [bool],
@@ -937,6 +967,7 @@ priv fn fl_step_forward_inst(
     reg_is_linear: [bool],
     reg_has_borrow_ty: [bool],
     has_counted: bool,
+    drop_non_linear_sub: bool,
     mut slot_st: Vec<u8>,
     mut slot_taint: Vec<u8>,
     mut addr_taken: Vec<bool>,
@@ -973,18 +1004,25 @@ priv fn fl_step_forward_inst(
                 | BirOp.ArenaEmptySlice { dst } => {
                     fl_bump_reg_taint(mut reg_taint, dst, TAINT_RAW_ADDR, mut reg_changed)
                 },
-                BirOp.MakeStackFn { dst, .. } => {
-                    let cap_t: u8 = TAINT_TYPED_BORROW
-                    for r in lo.reads { cap_t = fl_combine_taint(cap_t, fl_raw_taint(reg_taint[r.to_u64()])) }
-                    for s in lo.slots { cap_t = fl_combine_taint(cap_t, fl_raw_taint(slot_taint[s.to_u64()])) }
-                    fl_bump_reg_taint(mut reg_taint, dst, cap_t, mut reg_changed)
+                BirOp.MakeStackFn { dst, captures, .. } => {
+                    if captures.len() > 0u64 || !cfg.allow_param_borrows {
+                        let cap_t: u8 = TAINT_TYPED_BORROW
+                        for r in lo.reads { cap_t = fl_combine_taint(cap_t, fl_raw_taint(reg_taint[r.to_u64()])) }
+                        for s in lo.slots { cap_t = fl_combine_taint(cap_t, fl_raw_taint(slot_taint[s.to_u64()])) }
+                        fl_bump_reg_taint(mut reg_taint, dst, cap_t, mut reg_changed)
+                    }
                 },
-                BirOp.LendPlace { dst, place, .. }
-                | BirOp.BufSlice { dst, place, .. }
-                | BirOp.BufStrView { dst, place, .. } => {
+                BirOp.LendPlace { dst, place, .. } => {
                     let su: u64 = place.root.to_u64()
                     let base_t: u8 = if su < ns { fl_raw_taint(slot_taint[su]) } else { TAINT_CLEAN }
                     fl_bump_reg_taint(mut reg_taint, dst, fl_combine_taint(TAINT_TYPED_BORROW, base_t), mut reg_changed)
+                },
+                BirOp.BufSlice { dst, place, .. }
+                | BirOp.BufStrView { dst, place, .. } => {
+                    let su: u64 = place.root.to_u64()
+                    let base_t: u8 = if su < ns { fl_raw_taint(slot_taint[su]) } else { TAINT_CLEAN }
+                    let slice_t: u8 = if cfg.allow_param_borrows { base_t } else { fl_combine_taint(TAINT_TYPED_BORROW, base_t) }
+                    fl_bump_reg_taint(mut reg_taint, dst, slice_t, mut reg_changed)
                 },
                 BirOp.StrSlice { dst, src, .. } => {
                     let du: u64 = dst.to_u64()
@@ -1165,7 +1203,7 @@ priv fn fl_step_forward_inst(
                         detail: slot_st[su].to_u64(),
                     })
                 }
-                let base_t: u8 = if slot_has_borrow_ty[su] { TAINT_TYPED_BORROW } else { TAINT_CLEAN }
+                let base_t: u8 = fl_slot_base_taint(m, cfg, slot_has_borrow_ty[su], f.slots[su].ty)
                 slot_taint[su] = fl_combine_taint(base_t, src_t)
                 if !has_counted { slot_st[su] = 1u8 }
             } else {
@@ -1183,16 +1221,16 @@ priv fn fl_step_forward_inst(
                 }
             }
             if !has_counted { slot_st[su] = 0u8 }
-            slot_taint[su] = if slot_has_borrow_ty[su] { 1u8 } else { 0u8 }
+            slot_taint[su] = fl_slot_base_taint(m, cfg, slot_has_borrow_ty[su], f.slots[su].ty)
         },
         BirOp.DropSlot { slot } => {
             let su: u64 = slot.to_u64()
-            if record_issues && slot_is_linear[su] {
+            if record_issues && slot_is_linear[su] && !slot_is_ref[su] && !slot_linear_droppable[su] && !drop_non_linear_sub {
                 issues.push(FrameIssue { kind: FrameIssueKind.LinearDropForbidden, site, item: FrameItemKind.Slot { id: slot }, detail: slot_st[su].to_u64() })
             }
             if !has_counted {
                 slot_st[su] = 0u8
-                slot_taint[su] = if slot_has_borrow_ty[su] { 1u8 } else { 0u8 }
+                slot_taint[su] = fl_slot_base_taint(m, cfg, slot_has_borrow_ty[su], f.slots[su].ty)
             }
         },
         BirOp.SwapPlaces { a, b } => {
@@ -1202,8 +1240,8 @@ priv fn fl_step_forward_inst(
             let b_ind: bool = slot_is_ref[bu] || fl_place_has_deref(b) || addr_taken[bu]
             if !a_ind && !b_ind && a.projections.len() == 0u64 && b.projections.len() == 0u64 {
                 let ta: u8 = slot_taint[au]
-                slot_taint[au] = fl_combine_taint(if slot_has_borrow_ty[au] { 1u8 } else { 0u8 }, slot_taint[bu])
-                slot_taint[bu] = fl_combine_taint(if slot_has_borrow_ty[bu] { 1u8 } else { 0u8 }, ta)
+                slot_taint[au] = fl_combine_taint(fl_slot_base_taint(m, cfg, slot_has_borrow_ty[au], f.slots[au].ty), slot_taint[bu])
+                slot_taint[bu] = fl_combine_taint(fl_slot_base_taint(m, cfg, slot_has_borrow_ty[bu], f.slots[bu].ty), ta)
                 if !has_counted {
                     let sa: u8 = slot_st[au]
                     slot_st[au] = slot_st[bu]
@@ -1265,7 +1303,7 @@ priv fn fl_step_forward_inst(
                                     moved_here.push(place.root)
                                 }
                                 if !has_counted { slot_st[su] = 0u8 }
-                                slot_taint[su] = if slot_has_borrow_ty[su] { TAINT_TYPED_BORROW } else { TAINT_CLEAN }
+                                slot_taint[su] = fl_slot_base_taint(m, cfg, slot_has_borrow_ty[su], f.slots[su].ty)
                             }
                         },
                         ParamConvention.Inout => {
@@ -1501,9 +1539,11 @@ priv fn fl_layout_run_with(
             match op {
                 BirOp.LendPlace { dst, place }
                 | BirOp.RtBindBorrow { dst, place, .. }
-                | BirOp.RtSliceFromParts { dst, place, .. }
-                | BirOp.BufSlice { dst, place, .. }
-                | BirOp.BufStrView { dst, place, .. } => fl_push_borrow_dep(mut borrow_deps, dst, place.root),
+                | BirOp.RtSliceFromParts { dst, place, .. } => fl_push_borrow_dep(mut borrow_deps, dst, place.root),
+                BirOp.BufSlice { dst, place, .. }
+                | BirOp.BufStrView { dst, place, .. } => {
+                    if !cfg.allow_param_borrows { fl_push_borrow_dep(mut borrow_deps, dst, place.root) }
+                },
                 BirOp.MakeStackFn { dst, captures, .. } => {
                     for a in captures {
                         if a is BirCallArg.ByPlace { place, .. } { fl_push_borrow_dep(mut borrow_deps, dst, place.root) }
@@ -1689,6 +1729,7 @@ priv fn fl_layout_run_with(
     // Precompute per-slot and per-reg type properties once.
     let slot_needs_drop: Vec<bool> = Vec.filled(ns, false)
     let slot_is_linear: Vec<bool> = Vec.filled(ns, false)
+    let slot_linear_droppable: Vec<bool> = Vec.filled(ns, false)
     let slot_has_borrow_ty: Vec<bool> = Vec.filled(ns, false)
     let slot_is_imut: Vec<bool> = Vec.filled(ns, false)
     let slot_is_ref: Vec<bool> = Vec.filled(ns, false)
@@ -1699,9 +1740,33 @@ priv fn fl_layout_run_with(
         slot_is_ref[si] = fl_slot_is_param_ref(s)
         slot_needs_drop[si] = fl_type_needs_drop(m, mut memo, s.ty)
         slot_is_linear[si] = ty_linear[s.ty.to_u64()]
+        slot_linear_droppable[si] = has_counted && slot_is_linear[si] && fl_enum_has_non_linear_variant(m, memo, ty_linear.view_of(), s.ty)
         slot_has_borrow_ty[si] = ty_borrow[s.ty.to_u64()]
         slot_is_imut[si] = inline_interior_mut_in(m, mut memo, s.ty)
         slot_is_unwind_node[si] = fl_is_unwind_node_ty(m, memo, s.ty)
+    }
+
+    let reg_non_owning_lin: Vec<bool> = Vec.filled(nr, false)
+    if has_counted {
+        for bi in 0u64..nb {
+            if !reach[bi] { continue }
+            for inst in f.blocks[bi].insts {
+                match inst.op {
+                    BirOp.ExtractEnumTag | BirOp.ExtractEnumField | BirOp.ExtractField => {
+                        for r in local_operands(inst.op).reads { reg_non_owning_lin[r.to_u64()] = true }
+                    },
+                    _ => (),
+                }
+                match inst.ownership {
+                    Option.Some(OwnershipOp.Read { dst, .. })
+                    | Option.Some(OwnershipOp.Copy { dst, .. })
+                    | Option.Some(OwnershipOp.CopyReg { dst, .. }) => {
+                        reg_non_owning_lin[dst.to_u64()] = true
+                    },
+                    _ => (),
+                }
+            }
+        }
     }
 
     let reg_needs_drop: Vec<bool> = Vec.filled(nr, false)
@@ -1715,7 +1780,7 @@ priv fn fl_layout_run_with(
         let rl: bool = ty_linear[ty.to_u64()]
         let r_borrowed: bool = match f.counted { Option.Some(own) => own.regs[ri].borrowed, Option.None => false }
         reg_is_linear[ri] = rl && !r_borrowed
-        if rl && !r_borrowed { reg_to_lin[ri] = lin_regs.len(); lin_regs.push(ri.to_u32()) }
+        if rl && !r_borrowed && !reg_non_owning_lin[ri] { reg_to_lin[ri] = lin_regs.len(); lin_regs.push(ri.to_u32()) }
         reg_has_borrow_ty[ri] = ty_borrow[ty.to_u64()]
     }
 
@@ -1736,7 +1801,7 @@ priv fn fl_layout_run_with(
     if nb > 0u64 {
         for s in 0u64..ns {
             st_in[s] = 0u8
-            taint_in[s] = if slot_has_borrow_ty[s] { 1u8 } else { 0u8 }
+            taint_in[s] = fl_slot_base_taint(m, cfg, slot_has_borrow_ty[s], f.slots[s].ty)
         }
         for p in f.params {
             st_in[p.slot.to_u64()] = 1u8
@@ -1780,8 +1845,8 @@ priv fn fl_layout_run_with(
                 let isite = SuspendCallSite { fn_def: f.def, block_id: blk.id, inst_idx: ii.to_u32() }
                 fl_step_forward_inst(
                     m, f, cfg, clean_defs, op, lo, isite, ns, nr,
-                    slot_needs_drop.view_of(), slot_is_linear.view_of(), slot_is_ref.view_of(), slot_has_borrow_ty.view_of(), slot_is_imut.view_of(), slot_is_unwind_node.view_of(),
-                    reg_needs_drop.view_of(), reg_is_linear.view_of(), reg_has_borrow_ty.view_of(), has_counted,
+                    slot_needs_drop.view_of(), slot_is_linear.view_of(), slot_linear_droppable.view_of(), slot_is_ref.view_of(), slot_has_borrow_ty.view_of(), slot_is_imut.view_of(), slot_is_unwind_node.view_of(),
+                    reg_needs_drop.view_of(), reg_is_linear.view_of(), reg_has_borrow_ty.view_of(), has_counted, false,
                     mut cur_st, mut cur_taint, mut cur_addr, mut cur_mem_t, mut cur_scap,
                     mut reg_taint, mut reg_static, mut reg_ch, false, mut no_issues, false,
                 )
@@ -1790,7 +1855,7 @@ priv fn fl_layout_run_with(
                     for ch in own.blocks[bi].insts[ii].changes {
                         let cu: u64 = ch.slot.to_u64()
                         cur_st[cu] = fl_slot_state_code(ch.state)
-                        if ch.state is SlotState.Uninit { cur_taint[cu] = if slot_has_borrow_ty[cu] { 1u8 } else { 0u8 } }
+                        if ch.state is SlotState.Uninit { cur_taint[cu] = fl_slot_base_taint(m, cfg, slot_has_borrow_ty[cu], f.slots[cu].ty) }
                     }
                 }
             }
@@ -1926,11 +1991,17 @@ priv fn fl_layout_run_with(
                 let srow: u64 = sk * ns
                 for s in 0u64..ns { site_taint_pre[srow + s] = cur_taint[s] }
             }
+            let drop_non_lin_sub: bool = if has_counted {
+                match blk.insts[ii].ownership {
+                    Option.Some(OwnershipOp.Drop { .. }) => true,
+                    _ => false,
+                }
+            } else { false }
             let dummy_ch: bool = false
             fl_step_forward_inst(
                 m, f, cfg, clean_defs, op, lo, isite, ns, nr,
-                slot_needs_drop.view_of(), slot_is_linear.view_of(), slot_is_ref.view_of(), slot_has_borrow_ty.view_of(), slot_is_imut.view_of(), slot_is_unwind_node.view_of(),
-                reg_needs_drop.view_of(), reg_is_linear.view_of(), reg_has_borrow_ty.view_of(), has_counted,
+                slot_needs_drop.view_of(), slot_is_linear.view_of(), slot_linear_droppable.view_of(), slot_is_ref.view_of(), slot_has_borrow_ty.view_of(), slot_is_imut.view_of(), slot_is_unwind_node.view_of(),
+                reg_needs_drop.view_of(), reg_is_linear.view_of(), reg_has_borrow_ty.view_of(), has_counted, drop_non_lin_sub,
                 mut cur_st, mut cur_taint, mut cur_addr, mut cur_mem_t, mut cur_scap,
                 mut reg_taint, mut reg_static, mut dummy_ch, true, mut issues, true,
             )
@@ -1938,7 +2009,7 @@ priv fn fl_layout_run_with(
                 for ch in own.blocks[bi].insts[ii].changes {
                     let cu: u64 = ch.slot.to_u64()
                     cur_st[cu] = fl_slot_state_code(ch.state)
-                    if ch.state is SlotState.Uninit { cur_taint[cu] = if slot_has_borrow_ty[cu] { 1u8 } else { 0u8 } }
+                    if ch.state is SlotState.Uninit { cur_taint[cu] = fl_slot_base_taint(m, cfg, slot_has_borrow_ty[cu], f.slots[cu].ty) }
                 }
             }
             if at_site {
@@ -2343,7 +2414,9 @@ priv fn fl_layout_run_with(
                             let bad_conv: bool = !(convention is ParamConvention.Move) && !cfg.allow_param_borrows
                             let bad_proj: bool = place.projections.len() > 0u64 && !is_repass
                             let bad_ref: bool = slot_is_ref[su] && !is_repass
-                            let bad_bty: bool = slot_has_borrow_ty[su] && !(is_repass && slot_is_ref[su])
+                            let slice_repass: bool = is_repass && (convention is ParamConvention.Read) && (pabi is ParamAbi.UnpackedSlice) && site_taint_pre[srow + su] == TAINT_CLEAN
+                            let closure_repass: bool = is_repass && (convention is ParamConvention.Read) && (m.types[f.slots[su].ty.to_u64()] is BirTypeNode.Closure) && site_taint_pre[srow + su] == TAINT_CLEAN
+                            let bad_bty: bool = slot_has_borrow_ty[su] && !((is_repass && slot_is_ref[su]) || slice_repass || closure_repass)
                             let bad_taint: bool = if is_repass { site_taint_pre[srow + su] >= TAINT_RAW_ADDR } else { site_taint_pre[srow + su] != TAINT_CLEAN }
                             if formal_bad[ai] || bad_conv || bad_proj || abi_ptr || bad_ref || bad_bty || bad_taint {
                                 issues.push(FrameIssue { kind: FrameIssueKind.CallBoundaryBorrow, site: sc, item: FrameItemKind.Slot { id: place.root }, detail: f.slots[su].ty.to_u64() })
@@ -2367,8 +2440,9 @@ priv fn fl_layout_run_with(
                                 && (pabi is ParamAbi.RefPtr || (pabi is ParamAbi.UnpackedSlice && (r_stat || reg_taint[ru] < TAINT_RAW_ADDR)))
                             let read_by_ref: bool = (convention is ParamConvention.Read) && !reads_by_value_in(m, mut memo, rty) && !repass_read
                             let read_noncopy: bool = !(convention is ParamConvention.Move) && !r_stat && !repass_read && (reg_needs_drop[ru] || reg_is_linear[ru] || inline_interior_mut_in(m, mut memo, rty))
-                            let bty_bad: bool = reg_has_borrow_ty[ru] && !r_stat && !(repass_read && pabi is ParamAbi.UnpackedSlice && reg_taint[ru] < TAINT_RAW_ADDR)
-                            let r_bor_bad: bool = r_bor && !(repass_read && reg_taint[ru] < TAINT_RAW_ADDR)
+                            let clean_closure: bool = cfg.allow_param_borrows && (m.types[rty.to_u64()] is BirTypeNode.Closure) && reg_taint[ru] == TAINT_CLEAN
+                            let bty_bad: bool = reg_has_borrow_ty[ru] && !r_stat && !((repass_read && pabi is ParamAbi.UnpackedSlice && reg_taint[ru] < TAINT_RAW_ADDR) || clean_closure)
+                            let r_bor_bad: bool = r_bor && !((repass_read && reg_taint[ru] < TAINT_RAW_ADDR) || clean_closure)
                             let taint_bad: bool = if repass_read { reg_taint[ru] >= TAINT_RAW_ADDR } else { reg_taint[ru] != TAINT_CLEAN }
                             if reg_taint[ru] == TAINT_TLS {
                                 issues.push(FrameIssue { kind: FrameIssueKind.TlsAddrAcrossSuspend, site: sc, item: FrameItemKind.Reg { id: reg }, detail: rty.to_u64() })
@@ -2444,7 +2518,7 @@ priv fn fl_layout_run_with(
             }
             let is_tls: bool = rt == TAINT_TLS
             let is_safe_repass: bool = cfg.allow_param_borrows && rt == TAINT_CLEAN
-                && ((m.types[ty.to_u64()] is BirTypeNode.Slice) || (m.types[ty.to_u64()] is BirTypeNode.Str))
+                && ((m.types[ty.to_u64()] is BirTypeNode.Slice) || (m.types[ty.to_u64()] is BirTypeNode.Str) || (m.types[ty.to_u64()] is BirTypeNode.Closure))
             let is_borrow: bool = is_tls || rt != TAINT_CLEAN || (counted_borrow && !is_safe_repass) || (reg_has_borrow_ty[ri] && !is_stat && !is_safe_repass)
             if is_tls {
                 issues.push(FrameIssue { kind: FrameIssueKind.TlsAddrAcrossSuspend, site: sc, item, detail: ty.to_u64() })
@@ -2544,7 +2618,7 @@ priv fn fl_layout_run_with(
             if !cleanup_live {
                 if !live_s { continue }
                 if st_code == 0u8 && !is_ref {
-                    if slot_is_linear[si] {
+                    if slot_is_linear[si] && live_rs {
                         issues.push(FrameIssue { kind: FrameIssueKind.LinearUninitAcrossSuspend, site: sc, item, detail: s.ty.to_u64() })
                     } else if live_rs {
                         issues.push(FrameIssue { kind: FrameIssueKind.UninitializedSlotAcrossSuspend, site: sc, item, detail: s.ty.to_u64() })
@@ -2567,8 +2641,9 @@ priv fn fl_layout_run_with(
             let st_t: u8 = site_taint[srow + si]
             let is_lending: bool = s.ownership is BirSlotOwn.LendingTemp
             let is_tls: bool = st_t == TAINT_TLS
-            let is_safe_slice_slot: bool = cfg.allow_param_borrows && st_t == TAINT_CLEAN && !is_lending && (m.types[s.ty.to_u64()] is BirTypeNode.Slice)
-            let is_borrow: bool = is_ref || is_lending || (counted_borrow && !is_safe_slice_slot) || (slot_has_borrow_ty[si] && !is_safe_slice_slot) || st_t != TAINT_CLEAN
+            let is_safe_slice_slot: bool = cfg.allow_param_borrows && st_t == TAINT_CLEAN
+                && ((m.types[s.ty.to_u64()] is BirTypeNode.Slice) || (m.types[s.ty.to_u64()] is BirTypeNode.Closure))
+            let is_borrow: bool = is_ref || (is_lending && !is_safe_slice_slot) || (counted_borrow && !is_safe_slice_slot) || (slot_has_borrow_ty[si] && !is_safe_slice_slot) || st_t != TAINT_CLEAN
             if is_tls {
                 issues.push(FrameIssue { kind: FrameIssueKind.TlsAddrAcrossSuspend, site: sc, item, detail: s.ty.to_u64() })
             } else if is_borrow {

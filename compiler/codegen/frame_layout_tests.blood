@@ -673,3 +673,193 @@ test "frame_layout: a volatile load carries an address a volatile store saved" {
         assert fl_t_has_issue(l, .TlsAddrAcrossSuspend) == (val == 2)
     }
 }
+
+test "frame_layout: wasm config allows clean slice ByPlace repass, destructured linear enum reg, pre-init linear drop slot, and Option<Linear> DropSlot" {
+    let m = empty_wire().module
+    let t_unit: u32 = 0u32; m.types.push(BirTypeNode.Unit)
+    let t_u8: u32 = 1u32; m.types.push(BirTypeNode.Scalar { scalar: BirScalar.U8 })
+    let t_u32: u32 = 2u32; m.types.push(BirTypeNode.Scalar { scalar: BirScalar.U32 })
+    let t_u64: u32 = 3u32; m.types.push(BirTypeNode.Scalar { scalar: BirScalar.U64 })
+    let t_buf: u32 = 4u32; m.types.push(BirTypeNode.Buf { elem: t_u8 })
+    let t_slice: u32 = 5u32; m.types.push(BirTypeNode.Slice { elem: t_u8 })
+    let d_lin: u32 = fl_t_ref(mut m, "demo.LinOwned")
+    m.structs.push(BirStructDef { def: d_lin, fields: [BirField { name: "b", ty: t_buf }], field_ranges: [.None], linear: true })
+    m.struct_order.push(d_lin)
+    let t_lin: u32 = 6u32; m.types.push(BirTypeNode.Struct { def: d_lin })
+    let d_opt: u32 = fl_t_ref(mut m, "demo.OptLin")
+    m.enums.push(BirEnumDef { def: d_opt, variants: [BirVariantDef { name: "None", fields: [], field_ranges: [] }, BirVariantDef { name: "Some", fields: [BirField { name: "v", ty: t_lin }], field_ranges: [.None] }], group: [] })
+    m.enum_order.push(d_opt)
+    let t_opt: u32 = 7u32; m.types.push(BirTypeNode.Enum { def: d_opt })
+    let t_tup: u32 = 8u32; m.types.push(BirTypeNode.Tuple { items: [t_buf, t_lin] })
+    let d_mk_slice: u32 = fl_t_ref(mut m, "demo.mk_slice")
+    let d_take_slice: u32 = fl_t_ref(mut m, "demo.take_slice")
+    let d_mk_opt: u32 = fl_t_ref(mut m, "demo.mk_opt")
+    let d_eat_lin: u32 = fl_t_ref(mut m, "demo.eat_lin")
+    let cfg = cont_wasm_frame_config()
+    let memo = abi_memo(m)
+
+    // 1. Clean slice stored in a temp slot and passed ByPlace(Read) to a suspending call succeeds,
+    //    while a raw-address slice stored in the same slot is still rejected.
+    for raw in [false, true] {
+        let d_s: u32 = fl_t_ref(mut m, if raw { "demo.slice_raw" } else { "demo.slice_clean" })
+        let own = fl_t_plain_own(3u64, 1u64, [3u64])
+        own.blocks[0u64].insts[1u64].changes = [SlotChange { slot: 0u32, state: SlotState.Init }]
+        let prod = if raw {
+            fl_t_inst(BirOp.ArenaEmptySlice { dst: 0u32 })
+        } else {
+            fl_t_inst(BirOp.Call { dst: 0u32, callee: d_mk_slice, args: [] })
+        }
+        let f = fl_t_fn(d_s, t_unit, [t_slice, t_unit, t_unit], [BirSlot { id: 0u32, name: "s", ty: t_slice, kind: BirSlotKind.Temp }], [], [fl_t_ret(0u32, [
+            move prod,
+            fl_t_inst(BirOp.StorePlace { place: BirPlace { root: 0u32, projections: [] }, src: 0u32 }),
+            fl_t_inst(BirOp.Call { dst: 1u32, callee: d_take_slice, args: [BirCallArg.ByPlace { place: BirPlace { root: 0u32, projections: [] }, convention: ParamConvention.Read }] }),
+        ], 1u32)], Option.Some(own))
+        let l = frame_layout_run(m, mut memo, f, [SuspendCallSite { fn_def: d_s, block_id: 0u32, inst_idx: 2u32 }], cfg)
+        assert l.has_errors == raw
+    }
+
+    // 2. Pre-init linear slot with needs_drop across an earlier suspend (live_s=true from later StorePlace,
+    //    live_rs=false) + DropSlot on Option<Linear> + destructured Option<Linear> reg all succeed.
+    let d_ok: u32 = fl_t_ref(mut m, "demo.lin_enum_ok")
+    let own_ok = fl_t_plain_own(4u64, 2u64, [7u64])
+    own_ok.blocks[0u64].insts[3u64].changes = [SlotChange { slot: 0u32, state: SlotState.Init }]
+    own_ok.blocks[0u64].insts[4u64].changes = [SlotChange { slot: 0u32, state: SlotState.Uninit }]
+    own_ok.blocks[0u64].insts[5u64].changes = [SlotChange { slot: 1u32, state: SlotState.Init }]
+    own_ok.blocks[0u64].insts[6u64].changes = [SlotChange { slot: 1u32, state: SlotState.Uninit }]
+    let f_ok = fl_t_fn(d_ok, t_unit, [t_opt, t_u32, t_lin, t_unit], [
+        BirSlot { id: 0u32, name: "opt", ty: t_opt, kind: BirSlotKind.Local },
+        BirSlot { id: 1u32, name: "lin", ty: t_lin, kind: BirSlotKind.Local },
+    ], [], [fl_t_ret(0u32, [
+        fl_t_inst(BirOp.Call { dst: 0u32, callee: d_mk_opt, args: [] }),
+        fl_t_inst(BirOp.ExtractEnumTag { dst: 1u32, src: 0u32, enum_hash: d_opt }),
+        fl_t_inst(BirOp.ExtractEnumField { dst: 2u32, src: 0u32, enum_hash: d_opt, variant_idx: 1u32, field_idx: 0u64 }),
+        fl_t_inst(BirOp.StorePlace { place: BirPlace { root: 0u32, projections: [] }, src: 0u32 }),
+        fl_t_inst(BirOp.DropSlot { slot: 0u32 }),
+        fl_t_inst(BirOp.StorePlace { place: BirPlace { root: 1u32, projections: [] }, src: 2u32 }),
+        fl_t_inst(BirOp.Call { dst: 3u32, callee: d_eat_lin, args: [BirCallArg.ByPlace { place: BirPlace { root: 1u32, projections: [] }, convention: ParamConvention.Move }] }),
+    ], 3u32)], Option.Some(own_ok))
+    let l_ok = frame_layout_run(m, mut memo, f_ok, [SuspendCallSite { fn_def: d_ok, block_id: 0u32, inst_idx: 0u32 }], cfg)
+    assert !l_ok.has_errors && l_ok.emit_ready
+
+    // Negative control: DropSlot on a plain linear struct is still rejected under wasm config.
+    let d_drop: u32 = fl_t_ref(mut m, "demo.lin_struct_drop")
+    let own_drop = fl_t_plain_own(1u64, 1u64, [2u64])
+    own_drop.blocks[0u64].entry = [SlotState.Init]
+    own_drop.blocks[0u64].insts[1u64].changes = [SlotChange { slot: 0u32, state: SlotState.Uninit }]
+    let f_drop = fl_t_fn(d_drop, t_unit, [t_unit], [BirSlot { id: 0u32, name: "x", ty: t_lin, kind: BirSlotKind.Local }], [], [fl_t_ret(0u32, [
+        fl_t_inst(BirOp.Call { dst: 0u32, callee: d_eat_lin, args: [] }),
+        fl_t_inst(BirOp.DropSlot { slot: 0u32 }),
+    ], 0u32)], Option.Some(own_drop))
+    assert fl_t_has_issue(frame_layout_run(m, mut memo, f_drop, [SuspendCallSite { fn_def: d_drop, block_id: 0u32, inst_idx: 0u32 }], cfg), FrameIssueKind.LinearDropForbidden)
+
+    // 3. BufSlice from heap Vec passed ByPlace(Read) across suspend is accepted under wasm config,
+    //    while LendPlace from a local stack slot is still rejected; DropSlot on a non-linear
+    //    projected sub-field of a linear tuple is accepted.
+    let d_bs: u32 = fl_t_ref(mut m, "demo.buf_slice_repass")
+    let own_bs = fl_t_plain_own(5u64, 2u64, [6u64])
+    own_bs.blocks[0u64].insts[1u64].changes = [SlotChange { slot: 0u32, state: SlotState.Init }]
+    own_bs.blocks[0u64].insts[4u64].changes = [SlotChange { slot: 1u32, state: SlotState.Init }]
+    let f_bs = fl_t_fn(d_bs, t_unit, [t_buf, t_u64, t_slice, t_unit, t_unit], [
+        BirSlot { id: 0u32, name: "v", ty: t_buf, kind: BirSlotKind.Local },
+        BirSlot { id: 1u32, name: "s", ty: t_slice, kind: BirSlotKind.Temp },
+    ], [], [fl_t_ret(0u32, [
+        fl_t_inst(BirOp.BufNew { dst: 0u32, elem_ty: t_u8 }),
+        fl_t_inst(BirOp.StorePlace { place: BirPlace { root: 0u32, projections: [] }, src: 0u32 }),
+        fl_t_c64(1u32, 0u64),
+        fl_t_inst(BirOp.BufSlice { dst: 2u32, elem_ty: t_u8, place: BirPlace { root: 0u32, projections: [] }, start: 1u32, end: 1u32, writable: false, bounds: Bounds.Checked }),
+        fl_t_inst(BirOp.StorePlace { place: BirPlace { root: 1u32, projections: [] }, src: 2u32 }),
+        fl_t_inst(BirOp.Call { dst: 3u32, callee: d_take_slice, args: [BirCallArg.ByPlace { place: BirPlace { root: 1u32, projections: [] }, convention: ParamConvention.Read }] }),
+    ], 3u32)], Option.Some(own_bs))
+    let l_bs = frame_layout_run(m, mut memo, f_bs, [SuspendCallSite { fn_def: d_bs, block_id: 0u32, inst_idx: 5u32 }], cfg)
+    assert !l_bs.has_errors && l_bs.emit_ready
+
+    let d_pd: u32 = fl_t_ref(mut m, "demo.partial_tup_drop")
+    let own_pd = fl_t_plain_own(1u64, 1u64, [2u64])
+    own_pd.blocks[0u64].entry = [SlotState.Init]
+    own_pd.blocks[0u64].insts[1u64].changes = [SlotChange { slot: 0u32, state: SlotState.Uninit }]
+    let drop_sub = BirInst {
+        ownership: Option.Some(OwnershipOp.Drop {
+            access: BirMem.Root { at: BirPlace { root: 0u32, projections: [BirProj.Field { field_idx: 0u64, field_ty: t_buf }] } },
+            flag: Option.None,
+            reuse: Option.None,
+        }),
+        origin: Option.None,
+        op: BirOp.DropSlot { slot: 0u32 },
+        body_start: 0u64,
+        body_len: 0u64,
+    }
+    let f_pd = fl_t_fn(d_pd, t_unit, [t_unit], [BirSlot { id: 0u32, name: "pair", ty: t_tup, kind: BirSlotKind.Local }], [], [fl_t_ret(0u32, [
+        fl_t_inst(BirOp.Call { dst: 0u32, callee: d_eat_lin, args: [] }),
+        move drop_sub,
+    ], 0u32)], Option.Some(own_pd))
+    let l_pd = frame_layout_run(m, mut memo, f_pd, [SuspendCallSite { fn_def: d_pd, block_id: 0u32, inst_idx: 0u32 }], cfg)
+    assert !l_pd.has_errors && l_pd.emit_ready
+
+    // 4. OwnershipOp.Read of a linear slot passed ByValue(Read) across a loop suspend is not an
+    //    unconsumed owned linear register.
+    let d_lr: u32 = fl_t_ref(mut m, "demo.lin_read_loop")
+    let own_lr = fl_t_plain_own(2u64, 1u64, [2u64])
+    own_lr.blocks[0u64].entry = [SlotState.Init]
+    let load_read = BirInst {
+        ownership: Option.Some(OwnershipOp.Read {
+            dst: 0u32,
+            access: BirMem.Root { at: BirPlace { root: 0u32, projections: [] } },
+            loan: 0u32,
+        }),
+        origin: Option.None,
+        op: BirOp.LoadPlace { dst: 0u32, place: BirPlace { root: 0u32, projections: [] } },
+        body_start: 0u64,
+        body_len: 0u64,
+    }
+    let f_lr = fl_t_fn(d_lr, t_unit, [t_lin, t_unit], [BirSlot { id: 0u32, name: "x", ty: t_lin, kind: BirSlotKind.ParamInout }], [BirParam { name: "x", slot: 0u32, ty: t_lin, convention: ParamConvention.Inout }], [fl_t_ret(0u32, [
+        move load_read,
+        fl_t_inst(BirOp.Call { dst: 1u32, callee: d_eat_lin, args: [BirCallArg.ByValue { reg: 0u32, convention: ParamConvention.Read }] }),
+    ], 1u32)], Option.Some(own_lr))
+    let l_lr = frame_layout_run(m, mut memo, f_lr, [SuspendCallSite { fn_def: d_lr, block_id: 0u32, inst_idx: 1u32 }], cfg)
+    assert !l_lr.has_errors && l_lr.emit_ready
+
+    // 5. Zero-capture Closure (MakeFn / MakeStackFn { captures: [] }) stored in a temp slot and
+    //    passed ByPlace(Read) across a suspend call is accepted under wasm config, while a
+    //    stack-capturing MakeStackFn is still rejected (CallBoundaryBorrow & BorrowedSlotAcrossSuspend).
+    let t_cl: u32 = m.types.len().to_u32(); m.types.push(BirTypeNode.Closure { params: [], ret: t_unit })
+    let d_cb: u32 = fl_t_ref(mut m, "demo.cb_target")
+    let d_take_cl: u32 = fl_t_ref(mut m, "demo.take_cl")
+    m.functions.push(BirFunctionEntry {
+        def: d_take_cl,
+        function: fl_t_fn(
+            d_take_cl, t_unit, [t_unit],
+            [BirSlot { id: 0u32, name: "cb", ty: t_cl, kind: BirSlotKind.ParamBorrow }],
+            [BirParam { name: "cb", slot: 0u32, ty: t_cl, convention: ParamConvention.Read }],
+            [fl_t_ret(0u32, [fl_t_inst(BirOp.Const { dst: 0u32, value: BirLiteral.Unit })], 0u32)],
+            Option.None,
+        ),
+    })
+    let memo2 = abi_memo(m)
+    let d_cl_ok: u32 = fl_t_ref(mut m, "demo.zero_cap_cl_ok")
+    let own_cl_ok = fl_t_plain_own(2u64, 1u64, [3u64])
+    own_cl_ok.blocks[0u64].insts[1u64].changes = [SlotChange { slot: 0u32, state: SlotState.Init }]
+    let f_cl_ok = fl_t_fn(d_cl_ok, t_unit, [t_cl, t_unit], [BirSlot { id: 0u32, name: "cb", ty: t_cl, kind: BirSlotKind.Temp }], [], [fl_t_ret(0u32, [
+        fl_t_inst(BirOp.MakeFn { dst: 0u32, code: d_cb, captures: [] }),
+        fl_t_inst(BirOp.StorePlace { place: BirPlace { root: 0u32, projections: [] }, src: 0u32 }),
+        fl_t_inst(BirOp.Call { dst: 1u32, callee: d_take_cl, args: [BirCallArg.ByPlace { place: BirPlace { root: 0u32, projections: [] }, convention: ParamConvention.Read }] }),
+    ], 1u32)], Option.Some(own_cl_ok))
+    let l_cl_ok = frame_layout_run(m, mut memo2, f_cl_ok, [SuspendCallSite { fn_def: d_cl_ok, block_id: 0u32, inst_idx: 2u32 }], cfg)
+    assert !l_cl_ok.has_errors && l_cl_ok.emit_ready
+
+    let d_cl_bad: u32 = fl_t_ref(mut m, "demo.cap_cl_bad")
+    let own_cl_bad = fl_t_plain_own(3u64, 2u64, [5u64])
+    own_cl_bad.blocks[0u64].insts[1u64].changes = [SlotChange { slot: 0u32, state: SlotState.Init }]
+    own_cl_bad.blocks[0u64].insts[3u64].changes = [SlotChange { slot: 1u32, state: SlotState.Init }]
+    let f_cl_bad = fl_t_fn(d_cl_bad, t_unit, [t_u64, t_cl, t_unit], [
+        BirSlot { id: 0u32, name: "x", ty: t_u64, kind: BirSlotKind.Local },
+        BirSlot { id: 1u32, name: "cb", ty: t_cl, kind: BirSlotKind.Temp },
+    ], [], [fl_t_ret(0u32, [
+        fl_t_c64(0u32, 7u64),
+        fl_t_inst(BirOp.StorePlace { place: BirPlace { root: 0u32, projections: [] }, src: 0u32 }),
+        fl_t_inst(BirOp.MakeStackFn { dst: 1u32, code: d_cb, captures: [BirCallArg.ByPlace { place: BirPlace { root: 0u32, projections: [] }, convention: ParamConvention.Read }] }),
+        fl_t_inst(BirOp.StorePlace { place: BirPlace { root: 1u32, projections: [] }, src: 1u32 }),
+        fl_t_inst(BirOp.Call { dst: 2u32, callee: d_take_cl, args: [BirCallArg.ByPlace { place: BirPlace { root: 1u32, projections: [] }, convention: ParamConvention.Read }] }),
+    ], 2u32)], Option.Some(own_cl_bad))
+    let l_cl_bad = frame_layout_run(m, mut memo2, f_cl_bad, [SuspendCallSite { fn_def: d_cl_bad, block_id: 0u32, inst_idx: 4u32 }], cfg)
+    assert l_cl_bad.has_errors && fl_t_has_issue(l_cl_bad, FrameIssueKind.CallBoundaryBorrow)
+}
