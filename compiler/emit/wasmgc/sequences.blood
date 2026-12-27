@@ -1,0 +1,198 @@
+namespace blood.wasmgc
+
+// Each array type is immediately followed by its (data, offset, length)
+// descriptor. A view retains the array, even when its owner leaves scope.
+priv fn sequence_type(mut out: binfmt.ByteSink, id: u64, element: u8) {
+    out.push_bytes([0x5e, element, 1, 0x5f, 3, 0x63])
+    binfmt.push_sleb128(mut out, id.to_i64())
+    out.push_bytes([1, 0x7f, 0, 0x7f, 1])
+}
+
+priv fn scratch(f: compiler.BirFunction) -> u64 { f.params.len() + f.reg_types.len() + f.slots.len() + 1 }
+
+priv fn part(mut out: binfmt.ByteSink, id: u64, local: u64, offset: u64) {
+    get(mut out, local)
+    cast_ref(mut out, id + 1)
+    field(mut out, id + 1, offset)
+}
+
+priv fn length(mut out: binfmt.ByteSink, id: u64) {
+    cast_ref(mut out, id + 1)
+    field(mut out, id + 1, 2)
+    out.push_u8(0xad)
+}
+
+priv fn address(mut out: binfmt.ByteSink, id: u64, source: u64, pos: u64) {
+    part(mut out, id, source, 0)
+    part(mut out, id, source, 1)
+    get(mut out, pos)
+    out.push_bytes([0xa7, 0x6a])
+}
+
+priv fn read_at(mut out: binfmt.ByteSink, id: u64, source: u64, pos: u64, byte: bool) {
+    // Check the original i64 before wrapping to an array index.
+    get(mut out, pos)
+    get(mut out, source)
+    length(mut out, id)
+    out.push_u8(0x5a)
+    guard(mut out)
+    address(mut out, id, source, pos)
+    gc(mut out, if byte { 13 } else { 11 }, id)
+}
+
+priv fn check_boundary(mut out: binfmt.ByteSink, id: u64, source: u64, pos: u64) {
+    get(mut out, pos)
+    get(mut out, source)
+    length(mut out, id)
+    out.push_bytes([0x54, 0x04, 0x40])
+    address(mut out, id, source, pos)
+    gc(mut out, 13, id)
+    constant(mut out, 192, false)
+    out.push_u8(0x71)
+    constant(mut out, 128, false)
+    out.push_u8(0x46)
+    guard(mut out)
+    out.push_u8(0x0b)
+}
+
+priv fn subrange(mut out: binfmt.ByteSink, id: u64, source: u64, start: u64, end: u64, text: bool) {
+    get(mut out, start)
+    get(mut out, end)
+    out.push_u8(0x56)
+    get(mut out, end)
+    get(mut out, source)
+    length(mut out, id)
+    out.push_bytes([0x56, 0x72])
+    guard(mut out)
+    if text {
+        check_boundary(mut out, id, source, start)
+        check_boundary(mut out, id, source, end)
+    }
+    address(mut out, id, source, start)
+    get(mut out, end)
+    get(mut out, start)
+    out.push_bytes([0x7d, 0xa7])
+    gc(mut out, 0, id + 1)
+}
+
+priv fn copy_data(mut out: binfmt.ByteSink, id: u64, source: u64) {
+    for i in 0..3 { part(mut out, id, source, i) }
+    gc(mut out, 17, id)
+    index(mut out, id)
+}
+
+priv fn concatenate(mut out: binfmt.ByteSink, id: u64, left: u64, right: u64, data: u64) {
+    part(mut out, id, left, 2)
+    part(mut out, id, right, 2)
+    out.push_u8(0x6a)
+    gc(mut out, 7, id)
+    set(mut out, data)
+    get(mut out, data)
+    cast_ref(mut out, id)
+    constant(mut out, 0, false)
+    copy_data(mut out, id, left)
+    get(mut out, data)
+    cast_ref(mut out, id)
+    part(mut out, id, left, 2)
+    copy_data(mut out, id, right)
+    get(mut out, data)
+    cast_ref(mut out, id)
+    constant(mut out, 0, false)
+    get(mut out, data)
+    cast_ref(mut out, id)
+    out.push_bytes([0xfb, 15])
+    gc(mut out, 0, id + 1)
+}
+
+priv fn append_word(mut out: binfmt.ByteSink, id: u64, src: u64, elem: u64) {
+    // Only the owner can grow. Its offset is always zero.
+    part(mut out, id, src, 0)
+    out.push_bytes([0xfb, 15])
+    part(mut out, id, src, 2)
+    out.push_bytes([0x46, 4, 0x40])
+    part(mut out, id, src, 2)
+    constant(mut out, 2, false)
+    out.push_u8(0x6c)
+    constant(mut out, 1, false)
+    out.push_u8(0x6a)
+    gc(mut out, 7, id)
+    set(mut out, src + 1)
+    get(mut out, src + 1)
+    cast_ref(mut out, id)
+    constant(mut out, 0, false)
+    copy_data(mut out, id, src)
+    get(mut out, src)
+    cast_ref(mut out, id + 1)
+    get(mut out, src + 1)
+    cast_ref(mut out, id)
+    gc(mut out, 5, id + 1)
+    index(mut out, 0)
+    out.push_u8(0x0b)
+    part(mut out, id, src, 0)
+    part(mut out, id, src, 2)
+    get(mut out, elem)
+    gc(mut out, 14, id)
+    get(mut out, src)
+    cast_ref(mut out, id + 1)
+    part(mut out, id, src, 2)
+    constant(mut out, 1, false)
+    out.push_u8(0x6a)
+    gc(mut out, 5, id + 1)
+    index(mut out, 2)
+}
+
+priv fn sequence(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, op: compiler.BirOp) fails { compiler.BodyGap } {
+    let words = p.shapes.len()
+    let text = words + 2
+    let tmp = scratch(f)
+    let dest = match op {
+        .StrConst { dst, value } => {
+            if value.len() > 10000 { fail compiler.BodyGap { reason: "string literal exceeds array.new_fixed limit" } }
+            for i in 0..value.len() { constant(mut out, value.byte(i).to_u64(), false) }
+            gc(mut out, 8, text)
+            index(mut out, value.len())
+            constant(mut out, 0, false)
+            constant(mut out, value.len(), false)
+            gc(mut out, 0, text + 1)
+            dst
+        }
+        .StrConcat { dst, lhs, rhs } => { concatenate(mut out, text, reg(f, lhs), reg(f, rhs), tmp); dst }
+        .StrSlice { dst, src, start, end, .. } => { subrange(mut out, text, reg(f, src), reg(f, start), reg(f, end), true); dst }
+        .StrLen { dst, src } => { get(mut out, reg(f, src)); length(mut out, text); dst }
+        .StrByte { dst, src, index: pos, .. } => { read_at(mut out, text, reg(f, src), reg(f, pos), true); dst }
+        .BufNew { dst, .. } => {
+            constant(mut out, 0, false)
+            gc(mut out, 7, words)
+            constant(mut out, 0, false)
+            constant(mut out, 0, false)
+            gc(mut out, 0, words + 1)
+            dst
+        }
+        .BufPush { place, elem } => {
+            load(mut out, m, p, f, place)?
+            set(mut out, tmp)
+            append_word(mut out, words, tmp, reg(f, elem))
+            return
+        }
+        .BufLen { dst, source: .Place { place } } | .SliceLen { dst, place } => {
+            load(mut out, m, p, f, place)?
+            length(mut out, words)
+            dst
+        }
+        .BufSlice { dst, place, start, end, writable: false, .. } => {
+            load(mut out, m, p, f, place)?
+            set(mut out, tmp)
+            subrange(mut out, words, tmp, reg(f, start), reg(f, end), false)
+            dst
+        }
+        .SliceSub { dst, src, start, end, .. } => { subrange(mut out, words, reg(f, src), reg(f, start), reg(f, end), false); dst }
+        .BufGet { dst, source: .Place { place }, index: pos, take: false, .. } => {
+            load(mut out, m, p, f, place)?
+            set(mut out, tmp)
+            read_at(mut out, words, tmp, reg(f, pos), false)
+            dst
+        }
+        _ => fail compiler.BodyGap { reason: compiler.bir_op_name(op) }
+    }
+    set(mut out, reg(f, dest))
+}

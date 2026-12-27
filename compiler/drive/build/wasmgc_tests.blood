@@ -1,0 +1,50 @@
+namespace blood.drive
+
+test "wasmgc accepts explicit library builds and refuses native build options" {
+    let args: Vec<str> = ["build", "app", "--emit", "cdylib", "--target", "wasmgc", "-o", "out.wasm"]
+    let inv = parse_args(args, "default", .Compact)?
+    assert inv.cmd is .Build { target: "wasmgc", kind: .CDylib, .. }
+    assert qv2_target_triple(inv.cmd) == "wasm32-unknown-unknown"
+    for flag in ["--dev", "--symbols", "--lto=thin", "--opt=2", "--emit-header=app.h", "--rt-prefix=app"] {
+        let bad = args.clone()
+        bad.push(flag.clone())
+        assert (try parse_args(bad, "default", .Compact)) is .Err
+    }
+    assert (try parse_args(["build", "app", "--target", "wasmgc", "-o", "app"], "default", .Compact)) is .Err
+}
+
+test "wasmgc publishes a deterministic module and preserves it on a refused rebuild" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "blood-wasmgc")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let src = """
+            namespace app
+            pub struct Point { pub x: i64 }
+            priv fn read(point: Point) -> i64 { point.x }
+            @export("value")
+            pub fn value(x: i64) -> i64 { read(Point { x }) }
+            @export("echo")
+            pub fn echo(x: i32) -> i32 { x }
+            """
+        tgt_lib_app(root, ["value", "echo"], [("lib.blood", src.clone())])?
+        let out = "$dir/out.wasm"
+        let cmd = Command.Build { entry: "app", out: out.clone(), kind: .CDylib, target: "wasmgc" }
+        let inv = tgt_inv("$dir/db", cmd)
+        assert tgt_run(inv, root)?.code == 0
+        let first = std.sys.Fs.read(out)?
+        assert bp_wasm_magic(first.view_of())
+        assert tgt_run(inv, root)?.code == 0
+        assert std.sys.Fs.read(out)? == first
+        let other = "$dir/other/app"
+        tgt_lib_app(other, ["echo", "value"], [("lib.blood", src)])?
+        assert tgt_run(tgt_inv("$dir/other-db", cmd), other)?.code == 0
+        assert std.sys.Fs.read(out)? == first
+        let bad = "namespace app\n@export(\"value\") pub fn value(x: f64) -> f64 { x }\n"
+        tgt_lib_app(root, ["value"], [("lib.blood", bad)])?
+        let refused = tgt_run(inv, root)?
+        assert refused.code != 0
+        assert refused.text.contains("floating point")
+        assert std.sys.Fs.read(out)? == first
+    }
+}

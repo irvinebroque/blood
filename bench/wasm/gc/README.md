@@ -1,0 +1,59 @@
+# Experimental WasmGC libraries
+
+```sh
+blood build mypackage --target wasmgc --emit cdylib -o app.wasm
+```
+
+This build-only target uses the wasm32-unknown language profile. It links checked BIR and
+emits a standalone Wasm module directly, without Clang, wasm-ld, an allocator or linear
+memory. The module exports the selected integer functions. External services become
+`env` imports with the declared names. As with wasm32, enable imports with
+`common: Link { ld_flags: ["--allow-undefined"] }`. A JavaScript host can wrap these
+imports in `WebAssembly.Suspending` and exports in `WebAssembly.promising` for JSPI.
+
+The experiment supports a subset of integer code, records, variant matching and
+recursive enums. It can construct and grow owned vectors of 64-bit integers, read
+borrowed slices, concatenate UTF-8 strings, take views and read their bytes.
+Imports and exports use 32-bit or 64-bit integers. The usual ownership and type
+checks run before emission. Failure branches stay in the generated control flow.
+A Wasm trap carries no Blood diagnostic payload in this backend.
+
+Unsupported operations fail the build. These include arbitrary C bindings, linear
+resources, mutable parameters, arena allocation, allocation budgets, floating point,
+deep copies of mutable buffers and most standard library operations. No automatic
+fallback to the linear-memory backend occurs.
+
+## Build and test
+
+Use a compiler built from this branch and its matching standard library. From the
+repository root, with the seed compiler on PATH, build both into an empty directory.
+
+```sh
+mkdir -p scratch/std-store
+blood build --dev blood.drive.main -o scratch/blood
+BLOOD_STD_STORE=0 scratch/blood build --std-store "$PWD/scratch/std-store"
+```
+
+To test the [values package](values/src/values.blood) outside the compiler workspace,
+run the following from this directory. The comparison with `wasm32-unknown` needs
+Clang with wasm32 support and wasm-ld. The WasmGC build can run on its own.
+
+```sh
+compiler="$PWD/../../../scratch/blood"
+work=$(mktemp -d)
+cp -R values "$work/"
+for target in wasmgc wasm32-unknown; do
+    (cd "$work/values" && "$compiler" build values --target "$target" --emit cdylib -o "$work/$target.wasm")
+    node --input-type=module -e '
+        import { readFileSync } from "node:fs"
+        import { checkValues } from "./check.mjs"
+        checkValues(new WebAssembly.Module(readFileSync(process.argv[1])))
+    ' "$work/$target.wasm"
+done
+```
+
+Both modules must agree with the same independent arithmetic, UTF-8 and view
+expectations. The checks include signed overflow, unsigned carry, out-of-range
+indices with high bits set, a mid-code-point slice, a recursive tree, a loop and
+a borrowed vector slice after growth. Run the driver tests separately with
+`blood test compiler/drive/build/wasmgc_tests.blood` from the repository root.

@@ -1,0 +1,70 @@
+namespace blood.wasmgc
+
+priv fn nominal(m: compiler.BirModule, ty: u32) -> u32 fails { compiler.BodyGap } {
+    match m.types[base_type(m, ty)] {
+        .Struct { def } | .Enum { def } => def
+        _ => fail compiler.BodyGap { reason: "expected a nominal type" }
+    }
+}
+
+priv fn shape_index(p: Plan, def: u32) -> u64 fails { compiler.BodyGap } {
+    p.shapes.index_of_opt(def) ?? fail compiler.BodyGap { reason: "missing heap type $def" }
+}
+
+priv fn variant_offset(p: Plan, def: u32, variant: u32) -> u64 fails { compiler.BodyGap } {
+    let shape = p.shapes.values_view()[shape_index(p, def)?]
+    if variant.to_u64() >= shape.starts.len() { fail compiler.BodyGap { reason: "missing variant" } }
+    shape.starts[variant.to_u64()] + 1
+}
+
+priv fn cast_ref(mut out: binfmt.ByteSink, ty: u64) {
+    out.push_bytes([0xfb, 0x16])
+    binfmt.push_sleb128(mut out, ty.to_i64())
+}
+
+priv fn project(mut out: binfmt.ByteSink, p: Plan, def: u32, offset: u64) fails { compiler.BodyGap } {
+    let ty = shape_index(p, def)?
+    field(mut out, ty, offset)
+}
+
+priv fn load(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, place: compiler.BirPlace) fails { compiler.BodyGap } {
+    get(mut out, slot_id(f, place.root))
+    let ty = f.slots[place.root.to_u64()].ty
+    for part in place.projections {
+        ty = match part {
+            .Field { field_idx, field_ty } => {
+                project(mut out, p, nominal(m, ty)?, field_idx)?
+                field_ty
+            }
+            .Variant { variant_idx, field_idx, field_ty } => {
+                let def = nominal(m, ty)?
+                project(mut out, p, def, variant_offset(p, def, variant_idx)? + field_idx)?
+                field_ty
+            }
+            .Index { index: pos, elem_ty, .. } => {
+                set(mut out, scratch(f))
+                read_at(mut out, p.shapes.len(), scratch(f), reg(f, pos), false)
+                elem_ty
+            }
+            .Deref { elem_ty, mutable: false } => elem_ty
+            _ => fail compiler.BodyGap { reason: "unsupported projection" }
+        }
+    }
+}
+
+priv fn make_enum(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, def: u32, variant: u32, fields: Vec<u32>) fails { compiler.BodyGap } {
+    let id = shape_index(p, def)?
+    let shape = p.shapes.values_view()[id]
+    let start = variant_offset(p, def, variant)? - 1
+    constant(mut out, variant.to_u64(), false)
+    for i in 0..shape.fields.len() {
+        if i >= start && i - start < fields.len() {
+            get(mut out, reg(f, fields[i - start]))
+        } else {
+            let ty = value_type(m, shape.fields[i])?
+            if ty == 0x6d { null_value(mut out, m, p, shape.fields[i])? }
+            else { constant(mut out, 0, ty == 0x7e) }
+        }
+    }
+    gc(mut out, 0, id)
+}

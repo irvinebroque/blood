@@ -1,0 +1,57 @@
+namespace blood.wasmgc
+
+priv fn binary(mut out: binfmt.ByteSink, m: compiler.BirModule, f: compiler.BirFunction, ty: u32, kind: compiler.BirBinOp, lhs: u32, rhs: u32, dst: u32) fails { compiler.BodyGap } {
+    let scalar = match m.types[ty.to_u64()] {
+        .Scalar { scalar } => scalar
+        .Bool => compiler.BirScalar.U8
+        _ => fail compiler.BodyGap { reason: "non-integer binary operation" }
+    }
+    let wide = integer(scalar)? == 0x7e
+    let signed = compiler.is_signed_int(scalar)
+    let a = reg(f, lhs)
+    let b = reg(f, rhs)
+    get(mut out, a)
+    get(mut out, b)
+    let compare: u8 = if wide { 0x51 } else { 0x46 }
+    let math: u8 = if wide { 0x7c } else { 0x6a }
+    let sign: u8 = if signed { 0 } else { 1 }
+    let opcode: u8 = match kind {
+        .Eq => compare
+        .Ne => compare + 1
+        .Lt => compare + 2 + sign
+        .Gt => compare + 4 + sign
+        .Le => compare + 6 + sign
+        .Ge => compare + 8 + sign
+        .IntAddChecked | .IntAddWrap | .IntAddNoWrap => math
+        .IntSubChecked | .IntSubWrap | .IntSubNoWrap => math + 1
+        .IntMulWrap | .IntMulNoWrap => math + 2
+        .BitAnd => math + 7
+        .BitOr => math + 8
+        .BitXor => math + 9
+        _ => fail compiler.BodyGap { reason: "unsupported binary operation" }
+    }
+    if opcode >= math && compiler.bit_width(scalar) < 32 { fail compiler.BodyGap { reason: "narrow arithmetic" } }
+    out.push_u8(opcode)
+    if !(kind is .IntAddChecked || kind is .IntSubChecked) { return }
+    let result = reg(f, dst)
+    set(mut out, result)
+    if signed {
+        // Addition overflows if both operand signs differ from the sum.
+        // Subtraction overflows if the operands and the left/result differ.
+        get(mut out, a)
+        get(mut out, result)
+        out.push_u8(math + 9)
+        get(mut out, b)
+        get(mut out, if kind is .IntAddChecked { result } else { a })
+        out.push_u8(math + 9)
+        out.push_u8(math + 7)
+        constant(mut out, 0, wide)
+        out.push_u8(compare + 2)
+    } else {
+        get(mut out, if kind is .IntAddChecked { result } else { a })
+        get(mut out, if kind is .IntAddChecked { a } else { b })
+        out.push_u8(compare + 3)
+    }
+    guard(mut out)
+    get(mut out, result)
+}

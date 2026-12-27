@@ -667,6 +667,13 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
                             fail CliError.BadOperand { verb: verb.clone(), arg: "--emit-ir", want: CLI_BUILD_EMIT_IR_NEEDS_OUT, refusal: true }
                         }
                     }
+                    if target == "wasmgc" && (
+                        !has_cdylib || emit_ir || emit_header is .Some || rt_prefix != "" || dev_mode ||
+                        symbols || strip_blame || no_fallback || sanitizer.is_enabled() || lto is .Some ||
+                        pgo is .Some || opt is .Some || split.values.contains("--state-type") || out.trim() == ""
+                    ) {
+                        fail CliError.BadOperand { verb: verb.clone(), arg: target, want: "experimental wasmgc requires --emit cdylib -o OUT without native build options", refusal: true }
+                    }
                     let trimmed_target = target.trim()
                     if trimmed_target != "" {
                         let supported_wasm = try { blood.drive_core.Target.parse(trimmed_target)?.is_wasm() } catch { blood.drive_core.TargetInvalid.Unrecognized { .. } => false }
