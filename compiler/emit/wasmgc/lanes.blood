@@ -4,7 +4,7 @@ namespace blood.wasmgc
 // before a subsequent store. A mask uses one 0/1 byte per lane.
 priv fn lane_count(m: compiler.BirModule, ty: u32) -> u64 fails { compiler.BodyGap } {
     match m.types[ty.to_u64()] {
-        .Simd { lane: .U8, width } => width.to_u64()
+        .Simd { lane: .U8, width } | .Simd { lane: .I8, width } => width.to_u64()
         .Array { elem, len } if m.types[elem.to_u64()] is .Bool => len.to_u64()
         _ => fail compiler.BodyGap { reason: "expected byte lanes" }
     }
@@ -16,24 +16,27 @@ priv fn lane_get(mut out: binfmt.ByteSink, id: u64, src: u64, i: u64) {
     gc(mut out, 13, id)
 }
 
-priv fn lane_op(mut out: binfmt.ByteSink, f: compiler.BirFunction, id: u64, i: u64, a: u64, b: u64, op: compiler.BirOp) fails { compiler.BodyGap } {
+priv fn lane_op(mut out: binfmt.ByteSink, m: compiler.BirModule, f: compiler.BirFunction, id: u64, i: u64, a: u64, b: u64, op: compiler.BirOp) fails { compiler.BodyGap } {
     match op {
-        .LaneBinary { op: kind, .. } => {
+        .LaneBinary { op: kind, lhs, .. } => {
+            let signed = m.types[base_type(m, f.reg_types[lhs.to_u64()])] is .Simd { lane: .I8, .. }
             lane_get(mut out, id, a, i)
+            if signed { out.push_u8(0xc0) }
             lane_get(mut out, id, b, i)
+            if signed { out.push_u8(0xc0) }
             match kind {
                 .BitOr => out.push_u8(0x72)
                 .BitAnd => out.push_u8(0x71)
                 .BitXor => out.push_u8(0x73)
                 .Eq => out.push_u8(0x46)
-                .Lt => out.push_u8(0x49)
-                .Gt => out.push_u8(0x4b)
-                .Le => out.push_u8(0x4d)
+                .Lt => out.push_u8(if signed { 0x48 } else { 0x49 })
+                .Gt => out.push_u8(if signed { 0x4a } else { 0x4b })
+                .Le => out.push_u8(if signed { 0x4c } else { 0x4d })
                 .IntSubWrap => out.push_u8(0x6b)
                 .IntAddWrap => out.push_u8(0x6a)
-                .Ge => out.push_u8(0x4f)
+                .Ge => out.push_u8(if signed { 0x4e } else { 0x4f })
                 .Ne => out.push_u8(0x47)
-                .ShrWrap => out.push_bytes([0x41, 7, 0x71, 0x76])
+                .ShrWrap => out.push_bytes([0x41, 7, 0x71, if signed { 0x75 } else { 0x76 }])
                 _ => fail compiler.BodyGap { reason: "unsupported byte lane arithmetic" }
             }
         }
@@ -76,6 +79,20 @@ priv fn lane_op(mut out: binfmt.ByteSink, f: compiler.BirFunction, id: u64, i: u
 }
 
 priv fn lanes(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, op: compiler.BirOp) fails { compiler.BodyGap } {
+    let ty = match op {
+        .LaneBinary { ty, .. } | .LaneSplat { ty, .. } | .LaneGet { ty, .. }
+        | .LaneOp { ty, .. } | .Unary { ty, .. } => ty
+        _ => fail compiler.BodyGap { reason: "expected a vector operation" }
+    }
+    let operand = match op {
+        .LaneBinary { lhs, .. } => f.reg_types[lhs.to_u64()]
+        .LaneOp { kind: .WidenU8, dst: .Some(dst), .. } => f.reg_types[dst.to_u64()]
+        _ => ty
+    }
+    if m.types[base_type(m, operand)] is .Simd { lane, width } && compiler.bit_width(lane) > 8 {
+        word_lanes(mut out, m, p, f, op, width.to_u64(), lane)?
+        return
+    }
     let id = p.shapes.len() + 2
     let tmp = scratch(f)
     let i = tmp + 2
@@ -151,7 +168,7 @@ priv fn lanes(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compi
     } else {
         part(mut out, id, dest, 0)
         get(mut out, i)
-        lane_op(mut out, f, id, i, a, b, op)?
+        lane_op(mut out, m, f, id, i, a, b, op)?
         gc(mut out, 14, id)
     }
     get(mut out, i)
@@ -160,4 +177,125 @@ priv fn lanes(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compi
     get(mut out, i)
     constant(mut out, width, false)
     out.push_bytes([0x49, 0x0d, 0, 0x0b])
+}
+
+// Keep 16- and 32-bit values in unboxed word arrays. Stores to byte slices explicitly
+// split each lane into little-endian bytes after checking the full span.
+priv fn word_lanes(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, op: compiler.BirOp, width: u64, lane: compiler.BirScalar) fails { compiler.BodyGap } {
+    if width == 0 || width > 32 { fail compiler.BodyGap { reason: "unsupported word vector width" } }
+    let id = p.shapes.len() + 6
+    let bytes = p.shapes.len() + 2
+    let stride = if lane is .U32 { 4u64 } else { 2u64 }
+    let result = id
+    let dest = match op {
+        .LaneGet { dst, src, index: pos, .. } => {
+            read_at(mut out, id, reg(f, src), reg(f, pos), false)
+            if lane is .I16 { out.push_u8(0xc1) }
+            set(mut out, reg(f, dst))
+            return
+        }
+        .LaneSplat { dst, src, .. } => {
+            get(mut out, reg(f, src))
+            constant(mut out, width, false)
+            gc(mut out, 6, id)
+            dst
+        }
+        .LaneBinary { dst, op: kind, lhs, rhs, .. } => {
+            result = array_id(m, p, f.reg_types[dst.to_u64()])?
+            let signed = lane is .I16
+            let code: u8 = match kind {
+                .Eq => 0x46, .Ne => 0x47,
+                .Lt => if signed { 0x48 } else { 0x49 }, .Gt => if signed { 0x4a } else { 0x4b },
+                .Le => if signed { 0x4c } else { 0x4d }, .Ge => if signed { 0x4e } else { 0x4f },
+                .IntAddWrap => 0x6a, .IntSubWrap => 0x6b, .IntMulWrap => 0x6c,
+                .BitAnd => 0x71, .BitOr => 0x72, .BitXor => 0x73,
+                .ShlWrap => 0x74, .ShrWrap => if signed { 0x75 } else { 0x76 },
+                _ => fail compiler.BodyGap { reason: "unsupported word lane arithmetic" }
+            }
+            for i in 0..width {
+                for r in [lhs, rhs] {
+                    part(mut out, id, reg(f, r), 0)
+                    constant(mut out, i, false)
+                    gc(mut out, 11, id)
+                    if signed { out.push_u8(0xc1) }
+                }
+                if stride == 2 && (kind is .ShlWrap || kind is .ShrWrap) { out.push_bytes([0x41, 15, 0x71]) }
+                out.push_u8(code)
+                if stride == 2 && result == id {
+                    constant(mut out, 65535, false)
+                    out.push_u8(0x71)
+                }
+            }
+            gc(mut out, 8, result)
+            index(mut out, width)
+            dst
+        }
+        .LaneOp { kind: .Load, dst: .Some(dst), args, .. } => {
+            if array_id(m, p, f.reg_types[args[0].to_u64()])? != bytes { fail compiler.BodyGap { reason: "expected byte source" } }
+            let src = reg(f, args[0])
+            let pos = reg(f, args[1])
+            span(mut out, bytes, src, pos, width * stride)
+            for i in 0..width {
+                for j in 0..stride {
+                    address(mut out, bytes, src, pos)
+                    constant(mut out, i * stride + j, false)
+                    out.push_u8(0x6a)
+                    gc(mut out, 13, bytes)
+                    if j != 0 {
+                        constant(mut out, 8 * j, false)
+                        out.push_bytes([0x74, 0x72])
+                    }
+                }
+            }
+            gc(mut out, 8, id)
+            index(mut out, width)
+            dst
+        }
+        .LaneOp { kind: .WidenU8, dst: .Some(dst), args, .. } => {
+            for i in 0..width {
+                part(mut out, bytes, reg(f, args[0]), 0)
+                constant(mut out, i, false)
+                gc(mut out, 13, bytes)
+            }
+            gc(mut out, 8, id)
+            index(mut out, width)
+            dst
+        }
+        .LaneOp { kind: .StoreSlice, place: .Some(place), args, .. } => {
+            if array_id(m, p, compiler.place_ty(f, place))? != id { fail compiler.BodyGap { reason: "expected word destination" } }
+            let tmp = scratch(f)
+            load(mut out, m, p, f, place)?
+            set(mut out, tmp)
+            span(mut out, id, tmp, reg(f, args[1]), width)
+            address(mut out, id, tmp, reg(f, args[1]))
+            part(mut out, id, reg(f, args[0]), 0)
+            constant(mut out, 0, false)
+            constant(mut out, width, false)
+            gc(mut out, 17, id)
+            index(mut out, id)
+            return
+        }
+        .LaneOp { kind: .Store, place: .Some(place), args, .. } => {
+            if array_id(m, p, compiler.place_ty(f, place))? != bytes { fail compiler.BodyGap { reason: "expected byte destination" } }
+            let tmp = scratch(f)
+            load(mut out, m, p, f, place)?
+            set(mut out, tmp)
+            span(mut out, bytes, tmp, reg(f, args[1]), width * stride)
+            for i in 0..width * stride {
+                address(mut out, bytes, tmp, reg(f, args[1]))
+                constant(mut out, i, false)
+                out.push_u8(0x6a)
+                part(mut out, id, reg(f, args[0]), 0)
+                constant(mut out, i / stride, false)
+                gc(mut out, 11, id)
+                constant(mut out, 8 * (i % stride), false)
+                out.push_u8(0x76)
+                gc(mut out, 14, bytes)
+            }
+            return
+        }
+        _ => fail compiler.BodyGap { reason: "unsupported word lane operation" }
+    }
+    fixed_sequence(mut out, result, width)
+    set(mut out, reg(f, dest))
 }

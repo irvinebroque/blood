@@ -16,6 +16,9 @@ of integer code. Checked 32-bit and 64-bit arithmetic includes addition,
 subtraction, multiplication, division, remainder and signed negation. As in
 Blood, both signed division and remainder trap on the minimum value and -1.
 It also supports unsigned 64-bit high multiplication, rotates and checked shifts.
+Internal calls can use closures with statically known code targets and captured
+values. A `std.cell.Cell` uses a mutable GC field. Its address can only be used
+for cell loads and stores.
 
 The backend can construct, grow and copy vectors of 32-bit and 64-bit integers,
 bytes, booleans, strings, records, tuples and enum values. Each BIR copy
@@ -23,8 +26,9 @@ gets independent storage for mutable data, including vectors nested in
 records and other vectors. Immutable fields can share references. Updates
 to indexed record fields preserve the other fields. The backend also supports
 fixed arrays, borrowed slices, UTF-8 comparison, concatenation and views.
-Byte lane operations used by UTF-8 validation, copying and sets currently
-use scalar loops over GC arrays. Mutable scalar, record and buffer parameters
+Byte and word lane operations used by UTF-8 validation, UTF-16 conversion,
+copying and sets use scalar operations over GC arrays. String comparison
+orders the unsigned UTF-8 bytes of each view. Mutable scalar, record and buffer parameters
 return their updated value as an extra internal Wasm result. Ownership and type
 checks run before emission. Failure branches stay in the generated control flow.
 A Wasm trap carries no Blood diagnostic payload in this backend.
@@ -118,7 +122,9 @@ The [packet fixture](packets/src/packets.blood) exercises derived `bind.Pack`
 codecs, invalid packets, output bounds, equality of UTF-8 views at different
 offsets, a string copied from a mutable slice, nested copies followed by
 mutations, fixed byte constants, set growth and removal, high multiplication
-and decoding batches of records. From the same directory
+and decoding batches of records. Its JSON page test compares UTF-8 ordering,
+UTF-16 lengths and nested edits against a JavaScript oracle, including long
+common prefixes and supplementary characters. From the same directory
 with the same compiler and work directory, run
 
 ```sh

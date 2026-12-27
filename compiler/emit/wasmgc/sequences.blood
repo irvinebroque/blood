@@ -212,10 +212,30 @@ priv fn sequence(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: co
             equal_text(mut out, text, reg(f, lhs), reg(f, rhs), tmp + 2, reg(f, dst))
             return
         }
+        .StrPush { place, src } => {
+            load(mut out, m, p, f, place)?
+            set(mut out, tmp)
+            copy_sequence(mut out, text, tmp, .Some(reg(f, src)), tmp + 1)
+            store(mut out, m, p, f, place)?
+            return
+        }
+        .BufIntoStr { dst, src, len, .. } => {
+            get(mut out, reg(f, len))
+            get(mut out, reg(f, src))
+            length(mut out, text)
+            out.push_u8(0x56)
+            guard(mut out)
+            part(mut out, text, reg(f, src), 0)
+            part(mut out, text, reg(f, src), 1)
+            size32(mut out, reg(f, len))
+            gc(mut out, 0, text + 1)
+            dst
+        }
         .StrConcat { dst, lhs, rhs } => { copy_sequence(mut out, text, reg(f, lhs), .Some(reg(f, rhs)), tmp); dst }
         .StrSlice { dst, src, start, end, .. } => { subrange(mut out, text, reg(f, src), reg(f, start), reg(f, end), true); dst }
         .StrLen { dst, src } => { get(mut out, reg(f, src)); length(mut out, text); dst }
         .StrByte { dst, src, index: pos, .. } => { read_at(mut out, text, reg(f, src), reg(f, pos), true); dst }
+        .StrFromChar { dst, src } => { encode_char(mut out, text, reg(f, src), tmp + 2); dst }
         .StrFromUtf8Unchecked { dst, src } => { copy_sequence(mut out, text, reg(f, src), .None, tmp); dst }
         .BufNew { dst, elem_ty } => {
             let id = element_array(m, p, elem_ty)?
@@ -327,4 +347,41 @@ priv fn sequence(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: co
         _ => fail compiler.BodyGap { reason: compiler.bir_op_name(op) }
     }
     set(mut out, reg(f, dest))
+}
+
+// Match std.rt.str_char, including replacement of surrogate code points.
+priv fn encode_char(mut out: binfmt.ByteSink, id: u64, src: u64, tmp: u64) {
+    constant(mut out, 0xfffd, false)
+    get(mut out, src)
+    get(mut out, src)
+    constant(mut out, 0x10ffff, false)
+    out.push_u8(0x4b)
+    get(mut out, src)
+    constant(mut out, 0xd800, false)
+    out.push_u8(0x6b)
+    constant(mut out, 0x800, false)
+    out.push_bytes([0x49, 0x72, 0x1b])
+    set(mut out, tmp)
+    let limits = [128u64, 2048u64, 65536u64]
+    let leading = [0u64, 192u64, 224u64, 240u64]
+    for i in 0..4 {
+        if i < 3 {
+            get(mut out, tmp)
+            constant(mut out, limits[i], false)
+            out.push_bytes([0x49, 4, 0x6d])
+        }
+        for j in 0..i + 1 {
+            get(mut out, tmp)
+            constant(mut out, 6 * (i - j), false)
+            out.push_u8(0x76)
+            if j > 0 { out.push_bytes([0x41, 63, 0x71]) }
+            constant(mut out, if j == 0 { leading[i] } else { 128 }, false)
+            out.push_u8(0x72)
+        }
+        gc(mut out, 8, id)
+        index(mut out, i + 1)
+        fixed_sequence(mut out, id, i + 1)
+        if i < 3 { out.push_u8(5) }
+    }
+    out.push_bytes([0x0b, 0x0b, 0x0b])
 }

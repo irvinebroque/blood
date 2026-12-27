@@ -4,7 +4,9 @@ priv fn function_body(m: compiler.BirModule, p: Plan, f: compiler.BirFunction, u
     let out = binfmt.ByteSink.new()
     let pc = f.params.len() + f.reg_types.len() + f.slots.len()
     index(mut out, f.reg_types.len() + f.slots.len() + (if p.projected { 4u64 } else if p.sequences { 3u64 } else { 1u64 }))
-    for ty in f.reg_types {
+    let cells = cell_handles(m, p, f)?
+    for i in 0..f.reg_types.len() {
+        let ty = cells.get(i.to_u32()) ?? f.reg_types[i]
         out.push_u8(1)
         write_type(mut out, m, p, ty)?
     }
@@ -36,7 +38,27 @@ priv fn function_body(m: compiler.BirModule, p: Plan, f: compiler.BirFunction, u
         if block.id.to_u64() != i { fail compiler.BodyGap { reason: "non-contiguous block ids" } }
         if dispatch { out.push_u8(0x0b) }
         for inst in block.insts {
-            instruction(mut out, m, p, f, inst.op)?
+            match inst.op {
+                .AtomicAddr { dst, place } => {
+                    load(mut out, m, p, f, place)?
+                    set(mut out, reg(f, dst))
+                }
+                .CellLoad { dst, addr } | .CellStore { val: dst, addr } => {
+                    let ty = cells.get(addr) ?? fail compiler.BodyGap { reason: "unknown cell address" }
+                    let id = record_index(m, p, ty)?
+                    if p.shapes.values_view()[id].fields[0] != f.reg_types[dst.to_u64()] { fail compiler.BodyGap { reason: "cell type mismatch" } }
+                    get(mut out, reg(f, addr))
+                    if inst.op is .CellLoad {
+                        field(mut out, id, 0)
+                        set(mut out, reg(f, dst))
+                    } else {
+                        get(mut out, reg(f, dst))
+                        gc(mut out, 5, id)
+                        index(mut out, 0)
+                    }
+                }
+                _ => instruction(mut out, m, p, f, inst.op)?
+            }
             match inst.ownership {
                 .Some(.Copy { dst, .. }) | .Some(.CopyReg { dst, .. }) => {
                     let ty = f.reg_types[dst.to_u64()]
@@ -103,6 +125,14 @@ priv fn instruction(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f:
             }
             dst
         }
+        .TargetLinux { dst } => { constant(mut out, 0, false); dst }
+        .TargetOs { dst } => {
+            let tag = compiler.target_os_tag(.Wasm32Unknown)
+            if m.types[f.reg_types[dst.to_u64()].to_u64()] is .Enum { def } {
+                make_enum(mut out, m, p, f, def, tag.to_u32(), [])?
+            } else { constant(mut out, tag.to_u64(), false) }
+            dst
+        }
         .TypeSize { dst, ty, query } => {
             let memo = compiler.abi_memo_at(m, .B32)
             let bits = compiler.layout_query(m, mut memo, ty, query) ?? fail compiler.BodyGap { reason: "unknown wasm32 layout" }
@@ -129,18 +159,15 @@ priv fn instruction(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f:
             return
         }
         .TakeSlot { dst, slot } => { get(mut out, slot_id(f, slot)); dst }
-        .DropSlot { slot } => {
-            if value_type(m, f.slots[slot.to_u64()].ty)? == 0x6d {
-                null_value(mut out, m, p, f.slots[slot.to_u64()].ty)?
-                set(mut out, slot_id(f, slot))
-            }
-            return
-        }
+        // A drop may be conditional on a native ownership flag. A borrowed
+        // slot can still be live on the edge where the flag is clear.
+        // GC traces locals until overwrite or return. No finalizers here.
+        .DropSlot => return
         .Copy { dst, src } => { get(mut out, reg(f, src)); dst }
         // With no interrupts, resource drops or runtime callbacks, unwinding
         // only follows explicit BIR edges. Its previous runtime flag is dead.
         .UnwindBegin | .UnwindEnd => return
-        .LoadConstDef { dst, def_hash } => { baked_value(mut out, m, p, def_hash)?; dst }
+        .LoadConstDef { dst, def_hash } => { baked_value(mut out, m, p, def_hash, f.reg_types[dst.to_u64()])?; dst }
         .MakeArrayRepeat { dst, elem_ty, len, elem } => {
             if owns_buffer(m, elem_ty)? { fail compiler.BodyGap { reason: "repeated mutable element" } }
             let id = element_array(m, p, elem_ty)?
@@ -161,7 +188,7 @@ priv fn instruction(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f:
             } else { gc(mut out, 0, tuple_index(p, ty)?) }
             dst
         }
-        .LaneOp | .LaneSplat | .LaneBinary => { lanes(mut out, m, p, f, op)?; return }
+        .LaneOp | .LaneSplat | .LaneBinary | .LaneGet => { lanes(mut out, m, p, f, op)?; return }
         .Unary { dst, ty, op: kind, src } => {
             if m.types[ty.to_u64()] is .Simd { lanes(mut out, m, p, f, op)?; return }
             unary(mut out, m, ty, kind, reg(f, src))?
@@ -196,6 +223,15 @@ priv fn instruction(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f:
             project(mut out, p, enum_hash, variant_offset(p, enum_hash, variant_idx)? + field_idx)?
             dst
         }
+        .MakeFn { dst, code, captures } => {
+            make_callable(mut out, m, p, f, dst, code, [compiler.BirCallArg.ByValue { reg: r, convention: .Move } for r in captures])?
+            dst
+        }
+        .MakeStackFn { dst, code, captures } => {
+            make_callable(mut out, m, p, f, dst, code, captures)?
+            dst
+        }
+        .CallFn { dst, callee, args } => { call_function(mut out, m, p, f, dst, callee, args)?; return }
         .Call { dst, callee, args } => {
             arguments(mut out, m, p, f, args)?
             out.push_u8(0x10)

@@ -44,6 +44,7 @@ pub fn compile(prog: blood.query.ClosedBundle, native: blood.emit.NativeLinkSpec
 priv fn reachable(m: compiler.BirModule, roots: Set<u32>) -> Vec<u64> fails { compiler.BodyGap } {
     let indices = Map.new<u32, u64>()
     let work: Vec<u64> = []
+    let compare = text_compare_def(m)
     for i in 0..m.functions.len() {
         let row = m.functions[i]
         indices.insert(row.def, i)
@@ -64,11 +65,15 @@ priv fn reachable(m: compiler.BirModule, roots: Set<u32>) -> Vec<u64> fails { co
         let i = work.pop() ?? break
         if !seen.insert(i) { continue }
         rows.push(i)
+        if compare is .Some(def) && m.functions[i].def == def { continue }
         for b in m.functions[i].function.blocks {
             for ins in b.insts {
-                if ins.op is .Call { callee, .. } {
-                    work.push(indices.get(callee) ?? fail compiler.BodyGap { reason: "absent callee $callee" })
+                let callee = match ins.op {
+                    .Call { callee, .. } => callee
+                    .MakeFn { code, .. } | .MakeStackFn { code, .. } => code
+                    _ => continue
                 }
+                work.push(indices.get(callee) ?? fail compiler.BodyGap { reason: "absent callee $callee" })
             }
         }
     }
@@ -108,7 +113,7 @@ priv fn encode(m: compiler.BirModule, roots: Set<u32>, allow_imports: bool, entr
         if tag { types.push_bytes([0x7f, 0]) }
         for ty in shape.fields {
             write_type(mut types, m, p, ty)?
-            types.push_u8(0)
+            types.push_u8(if shape.cell { 1 } else { 0 })
         }
     }
     if p.sequences {
@@ -131,6 +136,7 @@ priv fn encode(m: compiler.BirModule, roots: Set<u32>, allow_imports: bool, entr
     index(mut exports, roots.len() + helpers)
     index(mut code, rows.len() + helpers + p.copies.len())
     let names = Set.new<str>()
+    let compare = text_compare_def(m)
     for i in 0..rows.len() {
         let row = m.functions[rows[i]]
         let f = row.function
@@ -143,7 +149,7 @@ priv fn encode(m: compiler.BirModule, roots: Set<u32>, allow_imports: bool, entr
         for param in f.params {
             if param.convention is .Inout && !packet {
                 let ty = m.types[param.ty.to_u64()]
-                if exported || !(ty is .Buf || ty is .Slice || ty is .Struct || ty is .Scalar || ty is .Bool) { fail compiler.BodyGap { reason: "unsupported mutable parameter" } }
+                if exported || (!(ty is .Slice) && !writeback(m, param.ty)) { fail compiler.BodyGap { reason: "unsupported mutable parameter" } }
             }
             parameter(mut types, m, p, param.ty, exported && !packet)?
         }
@@ -158,6 +164,11 @@ priv fn encode(m: compiler.BirModule, roots: Set<u32>, allow_imports: bool, entr
             blob(mut exports, name)
             exports.push_u8(0)
             index(mut exports, id)
+        }
+        if compare is .Some(def) && row.def == def {
+            let direct = text_compare_body(m, p, f)?
+            blob(mut code, direct.view())
+            continue
         }
         let body = function_body(m, p, f, updates) catch {
             compiler.BodyGap { reason } => {

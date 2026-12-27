@@ -98,6 +98,39 @@ export function checkPackets(module) {
     bytes.forEach((value, i) => e.blood_gc_set(data, i, value));
     return data;
   }
+  const utf8 = new TextEncoder();
+  const decode = new TextDecoder('utf-8', { fatal: true });
+  const page = (value, size = 16384) => {
+    const result = e.blood_gc_alloc(size);
+    const n = e.page(packet(utf8.encode(JSON.stringify(value))), result);
+    if (n < 0) return n;
+    const bytes = Uint8Array.from({ length: n }, (_, i) => e.blood_gc_get(result, i));
+    return JSON.parse(decode.decode(bytes));
+  };
+  // The input snapshot must outlive validation and edits to the nested copy.
+  // Byte ordering differs from UTF-16 order for U+E000 and U+10000.
+  const names = ['x', 'a"\nλ', '雪', '📦', '𐀀', '\ue000', 'same prefix '.repeat(20) + 'b', 'same prefix '.repeat(20) + 'a'];
+  for (const n of [1, 15, 16, 32, 65, 255]) {
+    for (const text of names) {
+      const name = text.repeat(Math.min(n, 8));
+      const first = Array.from({ length: n }, (_, i) => names[(i * 5) % names.length]);
+      const sorted = [...first, name].sort((a, b) => {
+        const left = utf8.encode(a), right = utf8.encode(b);
+        for (let i = 0; i < Math.min(left.length, right.length); i++) {
+          if (left[i] !== right[i]) return left[i] - right[i];
+        }
+        return left.length - right.length;
+      });
+      const actual = page({ rows: [first, [name]], limit: 100, name }, 65536);
+      check(actual.name === name && actual.limit === name.length);
+      check(JSON.stringify(actual.rows) === JSON.stringify([first, sorted]));
+    }
+  }
+  check(page({ rows: [], name: '', limit: 1 }) === -2);
+  check(page({ rows: [['x']], name: 'x', limit: 101 }) === -2);
+  check(page({ rows: [['x']], name: 'y', limit: 1 }) === -2);
+  check(page({ rows: [['x']], name: 'x', limit: 1 }, 1) === -3);
+
   // Use byte access as the independent oracle, including unaligned spans
   // and a high bit set in the i32 returned to JS.
   for (let size = 0; size <= 9; size++) {

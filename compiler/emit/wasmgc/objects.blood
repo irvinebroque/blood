@@ -80,7 +80,7 @@ priv fn record_index(m: compiler.BirModule, p: Plan, ty: u32) -> u64 fails { com
 
 priv fn writeback(m: compiler.BirModule, ty: u32) -> bool {
     match m.types[ty.to_u64()] {
-        .Struct | .Scalar | .Bool | .Buf => true
+        .Struct | .Scalar | .Bool | .Buf | .Str | .Enum | .Array | .Tuple => true
         _ => false
     }
 }

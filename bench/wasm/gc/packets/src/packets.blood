@@ -122,3 +122,34 @@ pub fn batch(input: [u8], mut output: [u8]) -> i32 {
     }
     messages.len().to_i32()
 }
+
+@derive(std.Json)
+priv struct Page {
+    rows: Vec<Vec<str>>
+    limit: u64
+    name: str
+}
+
+priv fn valid(page: Page) -> bool {
+    if page.rows.is_empty() || page.limit == 0 || page.limit > 100 { return false }
+    let names = [row[0].clone() for row in page.rows if !row.is_empty()]
+    names.any(|name| name == page.name)
+}
+
+priv fn replace_count(cell: std.cell.Cell<u64>, name: str) {
+    cell.set(std.utf16.utf8_to_utf16(name).len())
+}
+
+@export("page")
+pub fn page(input: [u8], mut output: [u8]) -> i32 {
+    let value = std.json.decode_bytes<Page>(input) catch { std.json.Bad { .. } => return -1 }
+    if !valid(value) { return -2 }
+    let count = std.cell.Cell.new(0u64)
+    replace_count(count, value.name)
+    let copy = value.rows.clone()
+    copy[0].push(value.name.clone())
+    copy[0].sort_by { a, b => a.cmp(b) }
+    let encoded = std.json.encode(Page { rows: [value.rows[0].clone(), copy[0].clone()], limit: count.get(), name: value.name.clone() })
+    if encoded.len() > output.len() { return -3 }
+    std.slice.copy_bytes(mut output, encoded).to_i32()
+}

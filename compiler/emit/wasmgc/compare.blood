@@ -1,0 +1,68 @@
+namespace blood.wasmgc
+
+// The native std.text.cmp uses a zero-allocation SIMD helper for long
+// inputs. Our scalarized SIMD temporaries are GC arrays. Lower the public
+// operation directly to an unsigned byte loop, including nonzero offsets.
+// Only construct the Ordering after the loop, outside any budgeted helper.
+priv fn text_compare_def(m: compiler.BirModule) -> Option<u32> {
+    for name in m.names {
+        if name.name != "std.text.cmp" { continue }
+        for row in m.functions {
+            if row.def != name.def { continue }
+            let f = row.function
+            if f.params.len() != 2 || f.budget.is_some() { return .None }
+            for param in f.params {
+                if !(param.convention is .Read) || !(m.types[param.ty.to_u64()] is .Str) { return .None }
+            }
+            let .Enum { def } = m.types[f.return_type.to_u64()] else { return .None }
+            for e in m.enums {
+                if e.def != def || e.variants.len() != 3 { continue }
+                for v in e.variants { if !v.fields.is_empty() { return .None } }
+                if e.variants[0].name == "Less" && e.variants[1].name == "Equal" && e.variants[2].name == "Greater" {
+                    return .Some(row.def)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn text_compare_body(m: compiler.BirModule, p: Plan, f: compiler.BirFunction) -> binfmt.ByteSink fails { compiler.BodyGap } {
+    let out = binfmt.ByteSink.new()
+    let id = p.shapes.len() + 2
+    // locals 2, 3 and 4 are the index and the two current bytes or lengths.
+    out.push_bytes([1, 3, 0x7f, 2, 0x40, 3, 0x40])
+    for side in 0..2 {
+        part(mut out, id, side, 2)
+        set(mut out, 3 + side)
+    }
+    for side in 0..2 {
+        get(mut out, 2)
+        get(mut out, 3 + side)
+        out.push_bytes([0x46, 0x0d, 1])
+    }
+    for side in 0..2 {
+        part(mut out, id, side, 0)
+        part(mut out, id, side, 1)
+        get(mut out, 2)
+        out.push_u8(0x6a)
+        gc(mut out, 13, id)
+        set(mut out, 3 + side)
+    }
+    get(mut out, 2)
+    out.push_bytes([0x41, 1, 0x6a])
+    set(mut out, 2)
+    get(mut out, 3)
+    get(mut out, 4)
+    out.push_bytes([0x46, 0x0d, 0, 0x0b, 0x0b])
+    // (left >= right) + (left > right)
+    for code in [0x4fu8, 0x4bu8] {
+        get(mut out, 3)
+        get(mut out, 4)
+        out.push_u8(code)
+    }
+    out.push_u8(0x6a)
+    gc(mut out, 0, record_index(m, p, f.return_type)?)
+    out.push_u8(0x0b)
+    out
+}

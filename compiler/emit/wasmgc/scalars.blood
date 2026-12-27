@@ -21,6 +21,7 @@ priv fn unary(mut out: binfmt.ByteSink, m: compiler.BirModule, ty: u32, kind: co
             constant(mut out, std.u64.MAX, wide)
             out.push_u8(if wide { 0x85 } else { 0x73 })
         }
+        .PopCount => { get(mut out, src); out.push_u8(if wide { 0x7b } else { 0x69 }) }
         .LeadingZeros | .TrailingZeros => {
             get(mut out, src)
             let base: u8 = if wide { 0x79 } else { 0x67 }
@@ -109,9 +110,10 @@ priv fn binary(mut out: binfmt.ByteSink, m: compiler.BirModule, f: compiler.BirF
         _ => fail compiler.BodyGap { reason: "unsupported binary operation" }
     }
     if opcode >= math && compiler.bit_width(scalar) < 32 {
-        if !(scalar is .U8) || opcode > math + 9 { fail compiler.BodyGap { reason: "narrow arithmetic" } }
+        if !(scalar is .U8) || opcode > math + 12 { fail compiler.BodyGap { reason: "narrow arithmetic" } }
         get(mut out, a)
         get(mut out, b)
+        if kind is .ShlWrap || kind is .ShrWrap { out.push_bytes([0x41, 7, 0x71]) }
         out.push_u8(opcode)
         if kind is .IntAddChecked || kind is .IntSubChecked || kind is .IntMulChecked {
             set(mut out, reg(f, dst))
@@ -120,7 +122,7 @@ priv fn binary(mut out: binfmt.ByteSink, m: compiler.BirModule, f: compiler.BirF
             out.push_u8(0x4b)
             guard(mut out)
             get(mut out, reg(f, dst))
-        } else if opcode <= math + 2 { constant(mut out, 255, false); out.push_u8(0x71) }
+        } else if opcode <= math + 2 || opcode == math + 10 { constant(mut out, 255, false); out.push_u8(0x71) }
         return
     }
     if signed && kind is .IntRemChecked {
@@ -173,20 +175,27 @@ priv fn binary(mut out: binfmt.ByteSink, m: compiler.BirModule, f: compiler.BirF
     get(mut out, result)
 }
 
-priv fn baked_value(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, def: u32) fails { compiler.BodyGap } {
+priv fn baked_value(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, def: u32, ty: u32) fails { compiler.BodyGap } {
     for c in m.consts {
         if c.def != def { continue }
         let n = c.value ?? fail compiler.BodyGap { reason: "unresolved constant" }
         match m.baked[n.to_u64()] {
             .Scalar { scalar, bits } => constant(mut out, compiler.canonical_scalar_bits(scalar, bits), integer(scalar)? == 0x7e)
-            .Array { items } if items.len() <= 10000 => {
-                for i in items {
-                    let .Scalar { scalar: .U8, bits } = m.baked[i.to_u64()] else { fail compiler.BodyGap { reason: "non-byte array constant" } }
-                    constant(mut out, bits, false)
-                }
+            .Str { value } if value.len() <= 10000 => {
+                for i in 0..value.len() { constant(mut out, value.byte(i).to_u64(), false) }
                 gc(mut out, 8, p.shapes.len() + 2)
+                index(mut out, value.len())
+                fixed_sequence(mut out, p.shapes.len() + 2, value.len())
+            }
+            .Array { items } if items.len() <= 10000 => {
+                let id = array_id(m, p, ty)?
+                for i in items {
+                    let .Scalar { scalar, bits } = m.baked[i.to_u64()] else { fail compiler.BodyGap { reason: "non-scalar array constant" } }
+                    constant(mut out, compiler.canonical_scalar_bits(scalar, bits), integer(scalar)? == 0x7e)
+                }
+                gc(mut out, 8, id)
                 index(mut out, items.len())
-                fixed_sequence(mut out, p.shapes.len() + 2, items.len())
+                fixed_sequence(mut out, id, items.len())
             }
             _ => fail compiler.BodyGap { reason: "unsupported constant" }
         }

@@ -1,18 +1,19 @@
 namespace blood.wasmgc
 
 priv fn element_array(m: compiler.BirModule, p: Plan, elem: u32) -> u64 fails { compiler.BodyGap } {
-    match m.types[elem.to_u64()] {
+    match m.types[base_type(m, elem)] {
         .Scalar { scalar: .I64 } | .Scalar { scalar: .U64 } => p.shapes.len()
         .Scalar { scalar: .U8 } | .Bool => p.shapes.len() + 2
-        .Unit | .Scalar { scalar: .U32 } | .Scalar { scalar: .I32 } => p.shapes.len() + 6
-        .Str | .Struct | .Enum | .Tuple => p.shapes.len() + 4
-        _ => fail compiler.BodyGap { reason: "unsupported buffer element" }
+        .Unit | .Scalar { scalar: .U16 } | .Scalar { scalar: .I16 } | .Scalar { scalar: .U32 } | .Scalar { scalar: .I32 } => p.shapes.len() + 6
+        .Slice | .Buf | .Array | .Str | .Struct | .Enum | .Tuple => p.shapes.len() + 4
+        _ => fail compiler.BodyGap { reason: "unsupported buffer element $elem" }
     }
 }
 
 priv fn array_id(m: compiler.BirModule, p: Plan, ty: u32) -> u64 fails { compiler.BodyGap } {
     match m.types[base_type(m, ty)] {
-        .Str => p.shapes.len() + 2
+        .Str | .Simd { lane: .I8, .. } | .Simd { lane: .U8, .. } => p.shapes.len() + 2
+        .Simd { lane: .U16, .. } | .Simd { lane: .I16, .. } | .Simd { lane: .U32, .. } => p.shapes.len() + 6
         .Buf { elem } | .Slice { elem } | .Array { elem, .. } => element_array(m, p, elem)?
         _ => fail compiler.BodyGap { reason: "expected a sequence descriptor" }
     }

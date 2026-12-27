@@ -11,6 +11,7 @@ priv fn plan_copies(m: compiler.BirModule, mut p: Plan, roots: Vec<u32>) fails {
         p.copies.insert(ty, p.imports.len() + p.functions.len() + p.copies.len())
         match m.types[ty.to_u64()] {
             .Buf { elem } | .Array { elem, .. } => pending.push(elem)
+            .Simd => ()
             .Struct | .Enum | .Tuple => {
                 let shape = p.shapes.values_view()[record_index(m, p, ty)?]
                 for field_ty in shape.fields { pending.push(field_ty) }
@@ -43,7 +44,9 @@ priv fn copy_array(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, ty:
         get(mut out, 2)
     }
     gc(mut out, 11, id)
-    cast_ref(mut out, record_index(m, p, elem)?)
+    if m.types[elem.to_u64()] is .Struct || m.types[elem.to_u64()] is .Enum || m.types[elem.to_u64()] is .Tuple {
+        cast_ref(mut out, record_index(m, p, elem)?)
+    }
     copy_call(mut out, p, elem)
     gc(mut out, 14, id)
     get(mut out, 2)
@@ -68,6 +71,7 @@ priv fn copy_helpers(mut types: binfmt.ByteSink, mut funcs: binfmt.ByteSink, mut
         get(mut body, 0)
         body.push_bytes([0x0f, 0x0b])
         match m.types[ty.to_u64()] {
+            .Simd => copy_sequence(mut body, array_id(m, p, ty)?, 0, .None, 1)
             .Buf { elem } | .Array { elem, .. } => copy_array(mut body, m, p, ty, elem)?
             _ => {
                 let id = record_index(m, p, ty)?
