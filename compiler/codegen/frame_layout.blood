@@ -410,7 +410,180 @@ priv fn fl_place_is_heap_buf(m: BirModule, f: BirFunction, place: BirPlace) -> b
         _ => base,
     }
     let eu: u64 = eff.to_u64()
-    eu < m.types.len() && (m.types[eu] is BirTypeNode.Buf)
+    if eu >= m.types.len() { return false }
+    match m.types[eu] {
+        BirTypeNode.Buf => true,
+        BirTypeNode.Array { len, .. } => len == 0u32,
+        _ => false,
+    }
+}
+
+/// Static slice of a local/parameter fixed-size array (`BirTypeNode.Array`) passed directly as a
+/// `ParamConvention.Read` `UnpackedSlice` argument to a suspending call. On resume, the caller
+/// restores the backing array slot onto its new Wasm stack frame and re-materializes the slice
+/// pointer from that fresh stack address rather than spilling a dangling stack pointer.
+pub struct RepassArraySlice {
+    pub place: BirPlace,
+    pub elem_ty: u32,
+    pub start: u64,
+    pub len: u64,
+}
+
+priv fn fl_inst_may_mutate_slot(op: BirOp, lo: LocalOperands, slot: u32) -> bool {
+    if has_index(lo.writes, slot) { return true }
+    match op {
+        BirOp.AtomicAddr { place, .. } => place.root == slot,
+        BirOp.LendPlace { place, .. } => place.root == slot,
+        BirOp.SwapPlaces { a, b } => a.root == slot || b.root == slot,
+        BirOp.AtomicStore | BirOp.AtomicRmw | BirOp.AtomicCmpXchg => has_index(lo.slots, slot),
+        BirOp.Call { args, .. }
+        | BirOp.CallFn { args, .. }
+        | BirOp.CCall { args, .. }
+        | BirOp.MakeStackFn { captures: args, .. } => {
+            for a in args {
+                if a is BirCallArg.ByPlace { place, convention } {
+                    if place.root == slot && !(convention is ParamConvention.Read) { return true }
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn fl_const_u64_for_reg(f: BirFunction, blk: BirBlock, before_idx: u64, reg: u32) -> Option<u64> {
+    let want_reg: Option<u32> = Option.Some(reg)
+    let want_slot: Option<u32> = Option.None
+    let scan: u64 = before_idx
+    while scan > 0u64 {
+        scan -= 1u64
+        let op = blk.insts[scan].op
+        let lo = local_operands(op)
+        if want_slot is Option.Some(s) {
+            if op is BirOp.StorePlace { place, src } && place.root == s && place.projections.len() == 0u64 {
+                want_slot = Option.None
+                want_reg = Option.Some(src)
+            } else if fl_inst_may_mutate_slot(op, lo, s) {
+                return Option.None
+            }
+        } else if want_reg is Option.Some(r) {
+            match op {
+                BirOp.Const { dst, value } if dst == r => {
+                    return match value {
+                        BirLiteral.Scalar { bits, .. } => Option.Some(bits),
+                        _ => Option.None,
+                    }
+                },
+                BirOp.Copy { dst, src } if dst == r => {
+                    want_reg = Option.Some(src)
+                },
+                BirOp.LoadPlace { dst, place } if dst == r => {
+                    if place.projections.len() != 0u64 { return Option.None }
+                    want_reg = Option.None
+                    want_slot = Option.Some(place.root)
+                },
+                _ => {
+                    if has_index(lo.defs, r) { return Option.None }
+                },
+            }
+        }
+    }
+    // Fall back to a unique SSA `BirOp.Const` definition hoisted into a dominating block.
+    if want_slot is Option.None && want_reg is Option.Some(r) {
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst.op is BirOp.Const { dst, value } && dst == r {
+                    return match value {
+                        BirLiteral.Scalar { bits, .. } => Option.Some(bits),
+                        _ => Option.None,
+                    }
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+/// Resolves a `ParamConvention.Read` `BirTypeNode.Slice` call argument at `(bi, ii)` that comes
+/// directly from an immutable `BirOp.BufSlice` of a non-empty `BirTypeNode.Array` place with
+/// constant bounds and no intervening mutation of the backing slot.
+pub fn cont_repass_array_slice(m: BirModule, f: BirFunction, bi: u64, ii: u64, arg: BirCallArg) -> Option<RepassArraySlice> {
+    if bi >= f.blocks.len() || ii >= f.blocks[bi].insts.len() { return Option.None }
+    let want_reg: Option<u32> = Option.None
+    let want_slot: Option<u32> = Option.None
+    match arg {
+        BirCallArg.ByPlace { place, convention } => {
+            if !(convention is ParamConvention.Read) || place.projections.len() != 0u64 { return Option.None }
+            let su: u64 = place.root.to_u64()
+            if su >= f.slots.len() { return Option.None }
+            let ty: u32 = f.slots[su].ty
+            if ty.to_u64() >= m.types.len() || !(m.types[ty.to_u64()] is BirTypeNode.Slice) { return Option.None }
+            want_slot = Option.Some(place.root)
+        },
+        BirCallArg.ByValue { reg, convention } => {
+            if !(convention is ParamConvention.Read) { return Option.None }
+            let ru: u64 = reg.to_u64()
+            if ru >= f.reg_types.len() { return Option.None }
+            let ty: u32 = f.reg_types[ru]
+            if ty.to_u64() >= m.types.len() || !(m.types[ty.to_u64()] is BirTypeNode.Slice) { return Option.None }
+            want_reg = Option.Some(reg)
+        },
+    }
+    let blk = f.blocks[bi]
+    let scan: u64 = ii
+    while scan > 0u64 {
+        scan -= 1u64
+        let op = blk.insts[scan].op
+        let lo = local_operands(op)
+        if want_slot is Option.Some(s) {
+            if op is BirOp.StorePlace { place, src } && place.root == s && place.projections.len() == 0u64 {
+                want_slot = Option.None
+                want_reg = Option.Some(src)
+            } else if fl_inst_may_mutate_slot(op, lo, s) {
+                return Option.None
+            }
+        } else if want_reg is Option.Some(r) {
+            match op {
+                BirOp.LoadPlace { dst, place } if dst == r => {
+                    if place.projections.len() != 0u64 { return Option.None }
+                    want_reg = Option.None
+                    want_slot = Option.Some(place.root)
+                },
+                BirOp.Copy { dst, src } if dst == r => {
+                    want_reg = Option.Some(src)
+                },
+                BirOp.BufSlice { dst, elem_ty, place: arr_place, start, end, writable, .. } if dst == r => {
+                    if writable { return Option.None }
+                    for proj in arr_place.projections {
+                        if proj is BirProj.Deref || proj is BirProj.Index { return Option.None }
+                    }
+                    let aru: u64 = arr_place.root.to_u64()
+                    if aru >= f.slots.len() { return Option.None }
+                    let pty: u32 = place_ty(f, arr_place)
+                    if pty.to_u64() >= m.types.len() { return Option.None }
+                    let BirTypeNode.Array { len: arr_len, .. } = m.types[pty.to_u64()] else { return Option.None }
+                    if arr_len == 0u32 { return Option.None }
+                    let Option.Some(sv) = fl_const_u64_for_reg(f, blk, scan, start) else { return Option.None }
+                    let Option.Some(ev) = fl_const_u64_for_reg(f, blk, scan, end) else { return Option.None }
+                    if sv > ev || ev > arr_len.to_u64() { return Option.None }
+                    for mid in (scan + 1u64)..ii {
+                        let mop = blk.insts[mid].op
+                        if fl_inst_may_mutate_slot(mop, local_operands(mop), arr_place.root) { return Option.None }
+                    }
+                    return Option.Some(RepassArraySlice {
+                        place: arr_place.clone(),
+                        elem_ty,
+                        start: sv,
+                        len: ev - sv,
+                    })
+                },
+                _ => {
+                    if has_index(lo.defs, r) { return Option.None }
+                },
+            }
+        }
+    }
+    Option.None
 }
 
 /// Linear-time `O(T + E)` borrow and linearity reachability tables over `m.types` via
@@ -2218,6 +2391,22 @@ priv fn fl_layout_run_with(
                     match op {
                         BirOp.Call { args, .. } | BirOp.CallFn { args, .. } => {
                             for arg in args {
+                                if cont_repass_array_slice(m, f, bi, ii, arg) is Option.Some(ras) {
+                                    let aru: u64 = ras.place.root.to_u64()
+                                    if !slot_is_imut[aru] {
+                                        let arg_live_after: bool = match arg {
+                                            BirCallArg.ByPlace { place, .. } => fl_bit_get(site_live_s.view_of(), k * sw, place.root.to_u64()),
+                                            BirCallArg.ByValue { reg, .. } => fl_bit_get(site_live_r.view_of(), k * rw, reg.to_u64()),
+                                        }
+                                        if !arg_live_after {
+                                            if !slot_is_ref[aru] || (f.export_name is Option.Some) {
+                                                fl_bit_set(mut site_live_s, k * sw, aru)
+                                                fl_bit_set(mut site_live_rs, k * sw, aru)
+                                            }
+                                            continue
+                                        }
+                                    }
+                                }
                                 match arg {
                                     BirCallArg.ByPlace { place, convention } => {
                                         if !(convention is ParamConvention.Move) {
@@ -2431,10 +2620,19 @@ priv fn fl_layout_run_with(
                             let bad_conv: bool = !(convention is ParamConvention.Move) && !cfg.allow_param_borrows
                             let bad_proj: bool = place.projections.len() > 0u64 && !is_repass
                             let bad_ref: bool = slot_is_ref[su] && !is_repass
-                            let slice_repass: bool = is_repass && (convention is ParamConvention.Read) && (pabi is ParamAbi.UnpackedSlice) && site_taint_pre[srow + su] == TAINT_CLEAN
+                            let repass_arr: bool = if is_repass && (convention is ParamConvention.Read) && (pabi is ParamAbi.UnpackedSlice) {
+                                match cont_repass_array_slice(m, f, vs.bi, vs.ii, args[ai]) {
+                                    Option.Some(ras) => {
+                                        let aru: u64 = ras.place.root.to_u64()
+                                        !slot_is_imut[aru] && !site_addr[srow + aru] && site_taint_pre[srow + aru] == TAINT_CLEAN
+                                    },
+                                    Option.None => false,
+                                }
+                            } else { false }
+                            let slice_repass: bool = is_repass && (convention is ParamConvention.Read) && (pabi is ParamAbi.UnpackedSlice) && (site_taint_pre[srow + su] == TAINT_CLEAN || repass_arr)
                             let closure_repass: bool = is_repass && (convention is ParamConvention.Read) && (m.types[f.slots[su].ty.to_u64()] is BirTypeNode.Closure) && site_taint_pre[srow + su] == TAINT_CLEAN
                             let bad_bty: bool = slot_has_borrow_ty[su] && !((is_repass && slot_is_ref[su]) || slice_repass || closure_repass)
-                            let bad_taint: bool = if is_repass { site_taint_pre[srow + su] >= TAINT_RAW_ADDR } else { site_taint_pre[srow + su] != TAINT_CLEAN }
+                            let bad_taint: bool = if repass_arr { false } else if is_repass { site_taint_pre[srow + su] >= TAINT_RAW_ADDR } else { site_taint_pre[srow + su] != TAINT_CLEAN }
                             if formal_bad[ai] || bad_conv || bad_proj || abi_ptr || bad_ref || bad_bty || bad_taint {
                                 issues.push(FrameIssue { kind: FrameIssueKind.CallBoundaryBorrow, site: sc, item: FrameItemKind.Slot { id: place.root }, detail: f.slots[su].ty.to_u64() })
                             }
@@ -2453,14 +2651,24 @@ priv fn fl_layout_run_with(
                                 ParamAbi.AggregateByMovePtr => !cfg.allow_move_ptr_params,
                                 ParamAbi.RefPtr | ParamAbi.UnpackedSlice => !cfg.allow_param_borrows,
                             }
+                            let repass_arr: bool = if cfg.allow_param_borrows && (convention is ParamConvention.Read) && (pabi is ParamAbi.UnpackedSlice) {
+                                match cont_repass_array_slice(m, f, vs.bi, vs.ii, args[ai]) {
+                                    Option.Some(ras) => {
+                                        let aru: u64 = ras.place.root.to_u64()
+                                        !slot_is_imut[aru] && !site_addr[srow + aru] && site_taint_pre[srow + aru] == TAINT_CLEAN
+                                    },
+                                    Option.None => false,
+                                }
+                            } else { false }
+                            let slice_clean: bool = r_stat || repass_arr || reg_taint[ru] == TAINT_CLEAN
                             let repass_read: bool = cfg.allow_param_borrows && (convention is ParamConvention.Read)
-                                && (pabi is ParamAbi.RefPtr || (pabi is ParamAbi.UnpackedSlice && (r_stat || reg_taint[ru] < TAINT_RAW_ADDR)))
+                                && ((pabi is ParamAbi.RefPtr && reg_taint[ru] < TAINT_RAW_ADDR) || (pabi is ParamAbi.UnpackedSlice && slice_clean))
                             let read_by_ref: bool = (convention is ParamConvention.Read) && !reads_by_value_in(m, mut memo, rty) && !repass_read
                             let read_noncopy: bool = !(convention is ParamConvention.Move) && !r_stat && !repass_read && (reg_needs_drop[ru] || reg_is_linear[ru] || inline_interior_mut_in(m, mut memo, rty))
                             let clean_closure: bool = cfg.allow_param_borrows && (m.types[rty.to_u64()] is BirTypeNode.Closure) && reg_taint[ru] == TAINT_CLEAN
-                            let bty_bad: bool = reg_has_borrow_ty[ru] && !r_stat && !((repass_read && pabi is ParamAbi.UnpackedSlice && reg_taint[ru] < TAINT_RAW_ADDR) || clean_closure)
-                            let r_bor_bad: bool = r_bor && !((repass_read && reg_taint[ru] < TAINT_RAW_ADDR) || clean_closure)
-                            let taint_bad: bool = if repass_read { reg_taint[ru] >= TAINT_RAW_ADDR } else { reg_taint[ru] != TAINT_CLEAN }
+                            let bty_bad: bool = reg_has_borrow_ty[ru] && !r_stat && !((repass_read && pabi is ParamAbi.UnpackedSlice && slice_clean) || clean_closure)
+                            let r_bor_bad: bool = r_bor && !((repass_read && (repass_arr || reg_taint[ru] < TAINT_RAW_ADDR)) || clean_closure)
+                            let taint_bad: bool = if repass_arr { false } else if repass_read { reg_taint[ru] >= TAINT_RAW_ADDR } else { reg_taint[ru] != TAINT_CLEAN }
                             if reg_taint[ru] == TAINT_TLS {
                                 issues.push(FrameIssue { kind: FrameIssueKind.TlsAddrAcrossSuspend, site: sc, item: FrameItemKind.Reg { id: reg }, detail: rty.to_u64() })
                             } else if formal_bad[ai] || (convention is ParamConvention.Inout) || abi_ptr || read_by_ref || taint_bad || bty_bad || r_bor_bad || read_noncopy {

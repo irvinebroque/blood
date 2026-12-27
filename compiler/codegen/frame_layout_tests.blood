@@ -946,6 +946,15 @@ test "frame_layout: wasm config allows clean slice ByPlace repass, destructured 
     // 8. Negative control: BufSlice on a stack fixed-size array (`BirTypeNode.Array`) across a
     //    suspend is strictly rejected (unlike heap `BirTypeNode.Buf`).
     let t_arr4: u32 = m.types.len().to_u32(); m.types.push(BirTypeNode.Array { elem: t_u8, len: 4u32 })
+    let d_take_sl: u32 = fl_t_ref(mut m, "demo.take_slice")
+    m.functions.push(BirFunctionEntry {
+        def: d_take_sl,
+        function: fl_t_fn(d_take_sl, t_unit, [t_unit], [
+            BirSlot { id: 0u32, name: "xs", ty: t_slice, kind: BirSlotKind.ParamBorrow },
+        ], [BirParam { name: "xs", slot: 0u32, ty: t_slice, convention: ParamConvention.Read }], [fl_t_ret(0u32, [
+            fl_t_inst(BirOp.Const { dst: 0u32, value: BirLiteral.Unit }),
+        ], 0u32)], Option.None),
+    })
     let memo4 = abi_memo(m)
     let d_arr_sl: u32 = fl_t_ref(mut m, "demo.stack_array_slice_bad")
     let own_as = fl_t_plain_own(5u64, 2u64, [5u64])
@@ -963,4 +972,61 @@ test "frame_layout: wasm config allows clean slice ByPlace repass, destructured 
     ], 2u32)], Option.Some(own_as))
     let l_as = frame_layout_run(m, mut memo4, f_as, [SuspendCallSite { fn_def: d_arr_sl, block_id: 0u32, inst_idx: 3u32 }], cfg)
     assert l_as.has_errors && fl_t_has_issue(l_as, FrameIssueKind.BorrowedSlotAcrossSuspend)
+
+    // 9. Repass-only BufSlice on a stack array passed directly as a `Read` `UnpackedSlice` arg
+    //    (e.g. `socket.write(b"\x00\xff")` / `sql.exec("...", [sql.int(x)])`) is accepted, spills
+    //    the backing array slot (not the slice descriptor), and re-materializes the slice pointer
+    //    from the restored array slot on resume; keeping the slice live AFTER the call still fails.
+    let d_arr_call_ok: u32 = fl_t_ref(mut m, "demo.stack_array_repass_ok")
+    let own_ac = fl_t_plain_own(4u64, 2u64, [5u64])
+    own_ac.blocks[0u64].entry = [SlotState.Init, SlotState.Uninit]
+    own_ac.blocks[0u64].insts[3u64].changes = [SlotChange { slot: 1u32, state: SlotState.Init }]
+    let f_ac = fl_t_fn(d_arr_call_ok, t_unit, [t_u64, t_u64, t_slice, t_unit], [
+        BirSlot { id: 0u32, name: "arr", ty: t_arr4, kind: BirSlotKind.Temp },
+        BirSlot { id: 1u32, name: "sl", ty: t_slice, kind: BirSlotKind.Temp },
+    ], [], [fl_t_ret(0u32, [
+        fl_t_c64(0u32, 0u64),
+        fl_t_c64(1u32, 4u64),
+        fl_t_inst(BirOp.BufSlice { dst: 2u32, elem_ty: t_u8, place: BirPlace { root: 0u32, projections: [] }, start: 0u32, end: 1u32, writable: false, bounds: Bounds.Proved }),
+        fl_t_inst(BirOp.StorePlace { place: BirPlace { root: 1u32, projections: [] }, src: 2u32 }),
+        fl_t_inst(BirOp.Call { dst: 3u32, callee: d_take_sl, args: [BirCallArg.ByPlace { place: BirPlace { root: 1u32, projections: [] }, convention: ParamConvention.Read }] }),
+    ], 3u32)], Option.Some(own_ac))
+    let l_ac = frame_layout_run(m, mut memo4, f_ac, [SuspendCallSite { fn_def: d_arr_call_ok, block_id: 0u32, inst_idx: 4u32 }], cfg)
+    assert !l_ac.has_errors && l_ac.emit_ready
+    assert fl_t_find_slot(l_ac, 0u64, 0u32) is Option.Some
+    assert fl_t_find_slot(l_ac, 0u64, 1u32) is Option.None
+
+    let d_arr_call_live_bad: u32 = fl_t_ref(mut m, "demo.stack_array_repass_live_after_bad")
+    let own_acl = fl_t_plain_own(5u64, 2u64, [6u64])
+    own_acl.blocks[0u64].entry = [SlotState.Init, SlotState.Uninit]
+    own_acl.blocks[0u64].insts[3u64].changes = [SlotChange { slot: 1u32, state: SlotState.Init }]
+    let f_acl = fl_t_fn(d_arr_call_live_bad, t_unit, [t_u64, t_u64, t_slice, t_unit, t_slice], [
+        BirSlot { id: 0u32, name: "arr", ty: t_arr4, kind: BirSlotKind.Temp },
+        BirSlot { id: 1u32, name: "sl", ty: t_slice, kind: BirSlotKind.Temp },
+    ], [], [fl_t_ret(0u32, [
+        fl_t_c64(0u32, 0u64),
+        fl_t_c64(1u32, 4u64),
+        fl_t_inst(BirOp.BufSlice { dst: 2u32, elem_ty: t_u8, place: BirPlace { root: 0u32, projections: [] }, start: 0u32, end: 1u32, writable: false, bounds: Bounds.Proved }),
+        fl_t_inst(BirOp.StorePlace { place: BirPlace { root: 1u32, projections: [] }, src: 2u32 }),
+        fl_t_inst(BirOp.Call { dst: 3u32, callee: d_take_sl, args: [BirCallArg.ByPlace { place: BirPlace { root: 1u32, projections: [] }, convention: ParamConvention.Read }] }),
+        fl_t_inst(BirOp.LoadPlace { dst: 4u32, place: BirPlace { root: 1u32, projections: [] } }),
+    ], 3u32)], Option.Some(own_acl))
+    let l_acl = frame_layout_run(m, mut memo4, f_acl, [SuspendCallSite { fn_def: d_arr_call_live_bad, block_id: 0u32, inst_idx: 4u32 }], cfg)
+    assert l_acl.has_errors && fl_t_has_issue(l_acl, FrameIssueKind.BorrowedSlotAcrossSuspend)
+
+    // Dynamic-bounds ByValue stack array slice is still rejected at the call boundary.
+    let d_arr_dyn_bad: u32 = fl_t_ref(mut m, "demo.stack_array_dyn_byval_bad")
+    let own_ad = fl_t_plain_own(4u64, 2u64, [4u64])
+    own_ad.blocks[0u64].entry = [SlotState.Init, SlotState.Init]
+    let f_ad = fl_t_fn(d_arr_dyn_bad, t_unit, [t_u64, t_u64, t_slice, t_unit], [
+        BirSlot { id: 0u32, name: "arr", ty: t_arr4, kind: BirSlotKind.Temp },
+        BirSlot { id: 1u32, name: "n", ty: t_u64, kind: BirSlotKind.ParamValue },
+    ], [BirParam { name: "n", slot: 1u32, ty: t_u64, convention: ParamConvention.Read }], [fl_t_ret(0u32, [
+        fl_t_c64(0u32, 0u64),
+        fl_t_inst(BirOp.LoadPlace { dst: 1u32, place: BirPlace { root: 1u32, projections: [] } }),
+        fl_t_inst(BirOp.BufSlice { dst: 2u32, elem_ty: t_u8, place: BirPlace { root: 0u32, projections: [] }, start: 0u32, end: 1u32, writable: false, bounds: Bounds.Checked }),
+        fl_t_inst(BirOp.Call { dst: 3u32, callee: d_take_sl, args: [BirCallArg.ByValue { reg: 2u32, convention: ParamConvention.Read }] }),
+    ], 3u32)], Option.Some(own_ad))
+    let l_ad = frame_layout_run(m, mut memo4, f_ad, [SuspendCallSite { fn_def: d_arr_dyn_bad, block_id: 0u32, inst_idx: 3u32 }], cfg)
+    assert l_ad.has_errors && fl_t_has_issue(l_ad, FrameIssueKind.CallBoundaryBorrow)
 }

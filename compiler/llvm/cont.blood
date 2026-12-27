@@ -711,6 +711,32 @@ priv fn cont_render_resume_call_args(
                 if ai >= repass_args.len() {
                     fail BodyGap { reason: "missing repass_arg for UnpackedSlice continuation resume parameter" }
                 }
+                if cont_repass_array_slice(m, c.f, site_block_idx, site_inst_idx, repass_args[ai]) is Option.Some(ras) {
+                    if ras.len == 0u64 {
+                        let ea = type_size_align(m, mut memo.abi, ras.elem_ty).align
+                        let empty = buf_empty_symbol(mut fe, ea)
+                        args.push("ptr ${empty}")
+                        args.push("i64 0")
+                    } else {
+                        let aru: u64 = ras.place.root.to_u64()
+                        let base_p: str = if ras.place.projections.len() == 0u64 && aru < fe.frame.slots.len() && fe.frame.slots[aru] is SlotStorage.SsaView { ptr, .. } {
+                            ptr.clone()
+                        } else {
+                            let (p, _) = place_ptr(mut out, mut fe, c, m, mut memo, ras.place)?
+                            p
+                        }
+                        let elem_p: str = if ras.start == 0u64 {
+                            base_p
+                        } else {
+                            let gep_p: str = "%ctr_as_${n}_${ai}"
+                            let gep_i: str = "%ctr_asi_${n}_${ai}"
+                            emit_unsigned_gep(mut out, fe, gep_p, gep_i, mem_ty(m, mut memo, ras.elem_ty), base_p, "${ras.start}")
+                            gep_p
+                        }
+                        args.push("ptr ${elem_p}")
+                        args.push("i64 ${ras.len}")
+                    }
+                } else {
                 match repass_args[ai] {
                     BirCallArg.ByPlace { place, .. } => {
                         let su: u64 = place.root.to_u64()
@@ -784,6 +810,7 @@ priv fn cont_render_resume_call_args(
                             fail BodyGap { reason: "UnpackedSlice ByValue repass reg $reg lacks a restored slice slot" }
                         }
                     },
+                }
                 }
             },
         }

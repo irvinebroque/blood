@@ -150,7 +150,8 @@ priv fn takes_buf_place_in(f: BirFunction, m: BirModule, memo: AbiMemo, abi: FnA
 /// The frame takes the unit's glue ids for its walk, and `emit_function` hands them back.
 /// Answers the definition's typed header; `e.out` then holds the body from its first line.
 pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef fails { BodyGap } {
-    let (staged, staged_regs) = plan_staged_consts(run.ctx.f, m, mut e.memo)?
+    let has_cont_req: bool = run.cont_req is Option.Some
+    let (staged, staged_regs): (Vec<StagedConst>, Vec<StagedConstReg>) = if has_cont_req { ([], []) } else { plan_staged_consts(run.ctx.f, m, mut e.memo)? }
     run.ctx.staged = move staged
     run.ctx.staged_regs = move staged_regs
     let flags_now = e.flags
@@ -186,7 +187,6 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     // A `fails` call's error check gets cold error edges unless its BIR already weighs it.
     for i in 0..f.blocks.len() { if prof.get(i).len() == 0 { let w = fallible_edge_prof(e.memo, f.blocks[i]); if w.len() > 0 { prof.set(i, w) } } }
     let dbg: str = if e.md.debug { " !dbg !$sp" } else { "" }
-    let has_cont_req: bool = run.cont_req is Option.Some
     let mem: str = if has_cont_req { "" } else { fn_effect_attrs(m, mut e.memo, f, c.abi, c.ownership, e.bounds, steps, run.linkage) }
     let decl_attrs: str = if !has_cont_req && steps is StepCount.Off { run.decl_attrs.clone() } else { "" }
     let allow_noalias_decl = effect_allows_noalias_decl(mem, decl_attrs)
