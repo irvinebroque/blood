@@ -10,6 +10,14 @@ priv fn sequence_type(mut out: binfmt.ByteSink, id: u64, element: u8) {
 
 priv fn scratch(f: compiler.BirFunction) -> u64 { f.params.len() + f.reg_types.len() + f.slots.len() + 1 }
 
+// Wrap a freshly constructed data array. Fixed arrays and lane values
+// share the representation used by buffers at offset zero.
+priv fn fixed_sequence(mut out: binfmt.ByteSink, id: u64, len: u64) {
+    constant(mut out, 0, false)
+    constant(mut out, len, false)
+    gc(mut out, 0, id + 1)
+}
+
 priv fn part(mut out: binfmt.ByteSink, id: u64, local: u64, offset: u64) {
     get(mut out, local)
     cast_ref(mut out, id + 1)
@@ -150,33 +158,6 @@ priv fn copy_sequence(mut out: binfmt.ByteSink, id: u64, left: u64, right: Optio
     gc(mut out, 0, id + 1)
 }
 
-// A Blood copy owns separate storage. The copied array can share its
-// immutable elements. Discovery rejects elements with a mutable buffer.
-priv fn copy_owner(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, dst: u32) fails { compiler.BodyGap } {
-    let ty = f.reg_types[dst.to_u64()]
-    if !owns_buffer(m, ty)? { return }
-    let value = reg(f, dst)
-    let tmp = scratch(f)
-    if m.types[ty.to_u64()] is .Buf {
-        copy_sequence(mut out, array_id(m, p, ty)?, value, .None, tmp)
-    } else if m.types[ty.to_u64()] is .Struct {
-        let id = record_index(m, p, ty)?
-        let fields = p.shapes.values_view()[id].fields
-        for i in 0..fields.len() {
-            get(mut out, value)
-            field(mut out, id, i)
-            if m.types[fields[i].to_u64()] is .Buf {
-                set(mut out, tmp)
-                copy_sequence(mut out, array_id(m, p, fields[i])?, tmp, .None, tmp + 1)
-            } else if owns_buffer(m, fields[i])? {
-                fail compiler.BodyGap { reason: "copy of a nested mutable buffer" }
-            }
-        }
-        gc(mut out, 0, id)
-    } else { fail compiler.BodyGap { reason: "copy of a mutable buffer" } }
-    set(mut out, value)
-}
-
 priv fn append_item(mut out: binfmt.ByteSink, id: u64, src: u64, elem: u64) {
     // Only the owner can grow. Its offset is always zero.
     part(mut out, id, src, 0)
@@ -224,9 +205,7 @@ priv fn sequence(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: co
             for i in 0..value.len() { constant(mut out, value.byte(i).to_u64(), false) }
             gc(mut out, 8, text)
             index(mut out, value.len())
-            constant(mut out, 0, false)
-            constant(mut out, value.len(), false)
-            gc(mut out, 0, text + 1)
+            fixed_sequence(mut out, text, value.len())
             dst
         }
         .StrEq { dst, lhs, rhs } => {
@@ -242,12 +221,11 @@ priv fn sequence(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: co
             let id = element_array(m, p, elem_ty)?
             constant(mut out, 0, false)
             gc(mut out, 7, id)
-            constant(mut out, 0, false)
-            constant(mut out, 0, false)
-            gc(mut out, 0, id + 1)
+            fixed_sequence(mut out, id, 0)
             dst
         }
         .BufFilled { dst, count, elem_ty, elem } => {
+            if owns_buffer(m, elem_ty)? { fail compiler.BodyGap { reason: "repeated mutable element" } }
             let id = element_array(m, p, elem_ty)?
             check_size(mut out, reg(f, count))
             get(mut out, reg(f, elem))
@@ -256,6 +234,35 @@ priv fn sequence(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: co
             constant(mut out, 0, false)
             size32(mut out, reg(f, count))
             gc(mut out, 0, id + 1)
+            dst
+        }
+        .BufPop { dst, place, .. } => {
+            let id = array_id(m, p, compiler.place_ty(f, place))?
+            load(mut out, m, p, f, place)?
+            set(mut out, tmp)
+            part(mut out, id, tmp, 2)
+            out.push_u8(0x45)
+            guard(mut out)
+            get(mut out, tmp)
+            cast_ref(mut out, id + 1)
+            part(mut out, id, tmp, 2)
+            out.push_bytes([0x41, 1, 0x6b])
+            gc(mut out, 5, id + 1)
+            index(mut out, 2)
+            part(mut out, id, tmp, 0)
+            part(mut out, id, tmp, 2)
+            gc(mut out, if id == text { 13 } else { 11 }, id)
+            // Do not keep removed elements alive through spare capacity.
+            if id == words + 4 {
+                part(mut out, id, tmp, 0)
+                part(mut out, id, tmp, 2)
+                out.push_bytes([0xd0, 0x6d])
+                gc(mut out, 14, id)
+            }
+            let ty = f.reg_types[dst.to_u64()]
+            if m.types[ty.to_u64()] is .Struct || m.types[ty.to_u64()] is .Enum || m.types[ty.to_u64()] is .Tuple {
+                cast_ref(mut out, record_index(m, p, ty)?)
+            }
             dst
         }
         .BufPush { place, elem } => {

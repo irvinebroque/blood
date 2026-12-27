@@ -80,7 +80,7 @@ priv fn record_index(m: compiler.BirModule, p: Plan, ty: u32) -> u64 fails { com
 
 priv fn writeback(m: compiler.BirModule, ty: u32) -> bool {
     match m.types[ty.to_u64()] {
-        .Struct | .Scalar | .Bool => true
+        .Struct | .Scalar | .Bool | .Buf => true
         _ => false
     }
 }
@@ -91,41 +91,58 @@ priv fn writebacks(m: compiler.BirModule, f: compiler.BirFunction) -> Vec<u32> {
     [a.slot for a in f.params if a.convention is .Inout && writeback(m, a.ty)]
 }
 
-priv fn writeback_slots(m: compiler.BirModule, f: compiler.BirFunction, args: Vec<compiler.BirCallArg>) -> Vec<u32> fails { compiler.BodyGap } {
-    let slots: Vec<u32> = []
-    for arg in args {
-        match arg {
-            .ByPlace { place, convention: .Inout } if writeback(m, compiler.place_ty(f, place)) => {
-                if !place.projections.is_empty() { fail compiler.BodyGap { reason: "projected mutable record" } }
-                slots.push(place.root)
-            }
-            .ByValue { reg: r, convention: .Inout } if writeback(m, f.reg_types[r.to_u64()]) => fail compiler.BodyGap { reason: "mutable record without a slot" }
-            _ => ()
-        }
-    }
-    slots
-}
-
-priv fn store(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, place: compiler.BirPlace, src: u32) fails { compiler.BodyGap } {
+// Consume a replacement from the operand stack. Reconstruct the immutable
+// fields from the innermost one out, stopping at the last array or slot.
+// Each inout result sees the previous result's updated sibling fields.
+priv fn store(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, place: compiler.BirPlace) fails { compiler.BodyGap } {
     let local = slot_id(f, place.root)
-    let ty = f.slots[place.root.to_u64()].ty
     if place.projections.is_empty() {
-        for a in f.params {
-            if a.slot == place.root && a.convention is .Inout && !writeback(m, ty) {
-                fail compiler.BodyGap { reason: "reassigning a mutable sequence" }
+        for param in f.params {
+            if param.slot == place.root && param.convention is .Inout && !writeback(m, param.ty) {
+                fail compiler.BodyGap { reason: "reassigning a mutable view" }
             }
         }
-        get(mut out, reg(f, src))
-    } else if place.projections.len() == 1 && place.projections[0] is .Field { field_idx, .. } {
-        let id = record_index(m, p, ty)?
-        for i in 0..p.shapes.values_view()[id].fields.len() {
-            if i == field_idx { get(mut out, reg(f, src)) }
-            else { get(mut out, local); field(mut out, id, i) }
+        set(mut out, local)
+        return
+    }
+    let ty = compiler.place_ty(f, place)
+    let tmp = scratch(f)
+    let value = tmp + match value_type(m, ty)? { 0x6d => 1u64, 0x7e => 3u64, _ => 2u64 }
+    set(mut out, value)
+    let prefix = compiler.BirPlace { root: place.root, projections: [] }
+    let start = 0u64
+    for i in 0..place.projections.len() {
+        if place.projections[i] is .Index { start = i + 1 }
+    }
+    for i in 0..start { prefix.projections.push(place.projections[i]) }
+    let array = 0u64
+    if start > 0 {
+        let .Ok(.Index { index: pos, .. }) = (try prefix.projections.pop()) else { fail compiler.BodyGap { reason: "invalid indexed store" } }
+        array = array_id(m, p, compiler.place_ty(f, prefix))?
+        load(mut out, m, p, f, prefix)?
+        set(mut out, tmp)
+        span(mut out, array, tmp, reg(f, pos), 1)
+        address(mut out, array, tmp, reg(f, pos))
+        prefix.projections.push(place.projections[start - 1])
+    }
+    for i in start..place.projections.len() {
+        let .Field { field_idx, .. } = place.projections[i] else { fail compiler.BodyGap { reason: "unsupported store projection" } }
+        let id = record_index(m, p, compiler.place_ty(f, prefix))?
+        for j in 0..field_idx { load(mut out, m, p, f, prefix)?; field(mut out, id, j) }
+        prefix.projections.push(place.projections[i])
+    }
+    get(mut out, value)
+    if m.types[ty.to_u64()] is .Struct || m.types[ty.to_u64()] is .Enum || m.types[ty.to_u64()] is .Tuple {
+        cast_ref(mut out, record_index(m, p, ty)?)
+    }
+    while prefix.projections.len() > start {
+        let .Ok(.Field { field_idx, .. }) = (try prefix.projections.pop()) else { fail compiler.BodyGap { reason: "invalid field store" } }
+        let id = record_index(m, p, compiler.place_ty(f, prefix))?
+        for j in (field_idx + 1)..p.shapes.values_view()[id].fields.len() {
+            load(mut out, m, p, f, prefix)?
+            field(mut out, id, j)
         }
         gc(mut out, 0, id)
-    } else if place.projections.len() == 1 && place.projections[0] is .Index { index: pos, .. } {
-        write_at(mut out, array_id(m, p, ty)?, local, reg(f, pos), reg(f, src))
-        return
-    } else { fail compiler.BodyGap { reason: "nested store" } }
-    set(mut out, local)
+    }
+    if start > 0 { gc(mut out, 14, array) } else { set(mut out, local) }
 }

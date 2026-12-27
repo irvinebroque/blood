@@ -65,7 +65,24 @@ export function checkPackets(module) {
     if (!condition) throw new Error('incorrect packet result');
   }
   for (const size of [1n, 2n, 3n, 17n, 65n]) {
-    for (let i = 0n; i < size; i++) check(e.copies(size, i) === i * 2n + BigInt(i % 3n === 0n));
+    for (let i = 0n; i < size; i++) {
+      check(e.copies(size, i) === i * 2n + BigInt(i % 3n === 0n));
+      check(e.nested(size, i) === i * 10n + 2n);
+    }
+  }
+  for (const size of [0n, 3n, 16n, 31n, 65n, 513n]) {
+    for (const step of [2n, 3n, 7n]) {
+      let expected = 0n;
+      for (let i = 0n; i < size; i++) if (i % step !== 0n) expected += i + 1n;
+      check(e.members(size, step) === expected);
+    }
+  }
+  for (const [i, value] of [255n, 16n, 0n, 128n].entries()) {
+    check(e.fixed(BigInt(i)) === value * 10n + 7n);
+  }
+  const words = [0n, 1n, 0xffffffffn, 1n << 32n, 0xdeadbeef01234567n, (1n << 64n) - 1n];
+  for (const x of words) for (const y of words) {
+    check(e.high(x, y) === BigInt.asIntN(64, (x * y) >> 64n));
   }
   const text = new TextEncoder().encode('aλxλaλaλ');
   const boundaries = [0, 1, 3, 4, 6, 7, 9, 10, 12];

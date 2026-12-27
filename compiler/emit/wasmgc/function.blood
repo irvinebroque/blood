@@ -3,7 +3,7 @@ namespace blood.wasmgc
 priv fn function_body(m: compiler.BirModule, p: Plan, f: compiler.BirFunction, updates: Vec<u32>) -> binfmt.ByteSink fails { compiler.BodyGap } {
     let out = binfmt.ByteSink.new()
     let pc = f.params.len() + f.reg_types.len() + f.slots.len()
-    index(mut out, f.reg_types.len() + f.slots.len() + (if p.sequences { 3u64 } else { 1u64 }))
+    index(mut out, f.reg_types.len() + f.slots.len() + (if p.projected { 4u64 } else if p.sequences { 3u64 } else { 1u64 }))
     for ty in f.reg_types {
         out.push_u8(1)
         write_type(mut out, m, p, ty)?
@@ -13,7 +13,8 @@ priv fn function_body(m: compiler.BirModule, p: Plan, f: compiler.BirFunction, u
         write_type(mut out, m, p, slot.ty)?
     }
     out.push_bytes([1, 0x7f])
-    if p.sequences { out.push_bytes([2, 0x6d, 1, 0x7f]) }
+    if p.sequences || p.projected { out.push_bytes([2, 0x6d, 1, 0x7f]) }
+    if p.projected { out.push_bytes([1, 0x7e]) }
     for i in 0..f.params.len() {
         get(mut out, i)
         set(mut out, slot_id(f, f.params[i].slot))
@@ -37,7 +38,14 @@ priv fn function_body(m: compiler.BirModule, p: Plan, f: compiler.BirFunction, u
         for inst in block.insts {
             instruction(mut out, m, p, f, inst.op)?
             match inst.ownership {
-                .Some(.Copy { dst, .. }) | .Some(.CopyReg { dst, .. }) => copy_owner(mut out, m, p, f, dst)?
+                .Some(.Copy { dst, .. }) | .Some(.CopyReg { dst, .. }) => {
+                    let ty = f.reg_types[dst.to_u64()]
+                    if p.copies.contains(ty) {
+                        get(mut out, reg(f, dst))
+                        copy_call(mut out, p, ty)
+                        set(mut out, reg(f, dst))
+                    }
+                }
                 _ => ()
             }
         }
@@ -102,8 +110,22 @@ priv fn instruction(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f:
             dst
         }
         .LoadPlace { dst, place } | .LendPlace { dst, place } => { load(mut out, m, p, f, place)?; dst }
+        .CheckBounds { place, index: pos } => {
+            load(mut out, m, p, f, place)?
+            set(mut out, scratch(f))
+            span(mut out, array_id(m, p, compiler.place_ty(f, place))?, scratch(f), reg(f, pos), 1)
+            return
+        }
+        .SwapPlaces { a, b } => {
+            load(mut out, m, p, f, a)?
+            load(mut out, m, p, f, b)?
+            store(mut out, m, p, f, a)?
+            store(mut out, m, p, f, b)?
+            return
+        }
         .StorePlace { place, src } => {
-            store(mut out, m, p, f, place, src)?
+            get(mut out, reg(f, src))
+            store(mut out, m, p, f, place)?
             return
         }
         .TakeSlot { dst, slot } => { get(mut out, slot_id(f, slot)); dst }
@@ -119,13 +141,29 @@ priv fn instruction(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f:
         // only follows explicit BIR edges. Its previous runtime flag is dead.
         .UnwindBegin | .UnwindEnd => return
         .LoadConstDef { dst, def_hash } => { baked_value(mut out, m, p, def_hash)?; dst }
+        .MakeArrayRepeat { dst, elem_ty, len, elem } => {
+            if owns_buffer(m, elem_ty)? { fail compiler.BodyGap { reason: "repeated mutable element" } }
+            let id = element_array(m, p, elem_ty)?
+            get(mut out, reg(f, elem))
+            constant(mut out, len.to_u64(), false)
+            gc(mut out, 6, id)
+            fixed_sequence(mut out, id, len.to_u64())
+            dst
+        }
         .MakeTuple { dst, ty, elems } => {
             for r in elems { get(mut out, reg(f, r)) }
-            gc(mut out, 0, tuple_index(p, ty)?)
+            if m.types[ty.to_u64()] is .Array { elem, .. } {
+                if elems.len() > 10000 { fail compiler.BodyGap { reason: "large fixed array" } }
+                let id = element_array(m, p, elem)?
+                gc(mut out, 8, id)
+                index(mut out, elems.len())
+                fixed_sequence(mut out, id, elems.len())
+            } else { gc(mut out, 0, tuple_index(p, ty)?) }
             dst
         }
         .LaneOp | .LaneSplat | .LaneBinary => { lanes(mut out, m, p, f, op)?; return }
         .Unary { dst, ty, op: kind, src } => {
+            if m.types[ty.to_u64()] is .Simd { lanes(mut out, m, p, f, op)?; return }
             unary(mut out, m, ty, kind, reg(f, src))?
             dst
         }
@@ -162,8 +200,17 @@ priv fn instruction(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f:
             arguments(mut out, m, p, f, args)?
             out.push_u8(0x10)
             index(mut out, p.functions.get(callee) ?? fail compiler.BodyGap { reason: "unknown function" })
-            let slots = writeback_slots(m, f, args)?
-            for i in 0..slots.len() { set(mut out, slot_id(f, slots[slots.len() - 1 - i])) }
+            for i in 0..args.len() {
+                match args[args.len() - 1 - i] {
+                    .ByPlace { place, convention: .Inout } if writeback(m, compiler.place_ty(f, place)) => {
+                        store(mut out, m, p, f, place)?
+                    }
+                    .ByValue { reg: r, convention: .Inout } if writeback(m, f.reg_types[r.to_u64()]) => {
+                        fail compiler.BodyGap { reason: "mutable argument without a place" }
+                    }
+                    _ => ()
+                }
+            }
             dst
         }
         .CCall { dst, sig, args, .. } => {

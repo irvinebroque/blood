@@ -46,6 +46,23 @@ test "wasmgc publishes a deterministic module and preserves it on a refused rebu
         assert refused.code != 0
         assert refused.text.contains("floating point")
         assert std.sys.Fs.read(out)? == first
+        // A fixed array is a GC allocation even if its native layout
+        // fits on the stack. The budget also covers direct callees.
+        let budget = """
+            namespace app
+            priv fn via_array(x: u64) -> u64 {
+                let data: [u64; 2] = [x, x + 1]
+                data[x % 2]
+            }
+            @export("value")
+            @budget(max_heap_allocs: 0)
+            pub fn value(x: u64) -> u64 { via_array(x) }
+            """
+        tgt_lib_app(root, ["value"], [("lib.blood", budget)])?
+        let unproved = tgt_run(inv, root)?
+        assert unproved.code != 0
+        assert unproved.text.contains("unproved allocation budget")
+        assert std.sys.Fs.read(out)? == first
     }
 }
 

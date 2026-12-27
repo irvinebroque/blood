@@ -14,26 +14,65 @@ priv enum ShapeKey { Named(u32), Tuple(u32) }
 priv struct Plan {
     priv shapes: Map<ShapeKey, Shape> = Map.new()
     priv imports: Map<str, compiler.CSignature> = Map.new()
+    priv copies: Map<u32, u64> = Map.new()
     priv functions: Map<u32, u64> = Map.new()
     priv sequences: bool = false
     priv references: bool = false
+    priv projected: bool = false
+    priv narrow_words: bool = false
     priv packets: bool = false
+}
+
+// Accept heap budgets only when the whole direct call graph stays scalar.
+// Every allocation in this backend produces a reference, and imports can
+// allocate outside that graph.
+priv fn check_allocation_free(m: compiler.BirModule, root: u32) fails { compiler.BodyGap } {
+    let roots = Set.new<u32>()
+    let _ = roots.insert(root)
+    for i in reachable(m, roots)? {
+        let f = m.functions[i].function
+        for slot in f.slots {
+            if value_type(m, slot.ty)? == 0x6d { fail compiler.BodyGap { reason: "unproved allocation budget" } }
+        }
+        for ty in f.reg_types {
+            if value_type(m, ty)? == 0x6d { fail compiler.BodyGap { reason: "unproved allocation budget" } }
+        }
+        for block in f.blocks {
+            for inst in block.insts {
+                if inst.op is .CCall { fail compiler.BodyGap { reason: "import in budgeted function" } }
+            }
+        }
+    }
 }
 
 priv fn discover(m: compiler.BirModule, rows: Vec<u64>) -> Plan fails { compiler.BodyGap } {
     let p = Plan {}
+    let copies: Vec<u32> = []
     let pending: Vec<u32> = []
     for i in rows {
         let f = m.functions[i].function
-        if f.budget is .Some || f.uses_arena || f.signal_safe { fail compiler.BodyGap { reason: "budgets, arenas and signal handlers are unsupported" } }
+        if f.uses_arena || f.signal_safe { fail compiler.BodyGap { reason: "arenas and signal handlers are unsupported" } }
+        if f.budget is .Some(budget) {
+            if budget.runtime || budget.max_steps.is_some() || budget.max_buffer_copies.is_some() {
+                fail compiler.BodyGap { reason: "unsupported runtime or work budget" }
+            }
+            check_allocation_free(m, m.functions[i].def)?
+        }
         pending.push(f.return_type)
         for slot in f.slots { pending.push(slot.ty) }
         for ty in f.reg_types { pending.push(ty) }
         for block in f.blocks {
             for inst in block.insts {
                 match inst.ownership {
+                    .Some(.Copy { dst, .. }) | .Some(.CopyReg { dst, .. }) => copies.push(f.reg_types[dst.to_u64()])
                     .Some(.BeginEdit) | .Some(.CommitEdit) => fail compiler.BodyGap { reason: "runtime cell edit" }
                     _ => ()
+                }
+                if inst.op is .SwapPlaces || (inst.op is .StorePlace { place, .. } && !place.projections.is_empty()) { p.projected = true }
+                if inst.op is .Call { args, .. } {
+                    for arg in args {
+                        if arg is .ByPlace { place, convention: .Inout } && !place.projections.is_empty() { p.projected = true }
+                    }
                 }
                 if inst.op is .CCall { sig, args, .. } {
                     if !(sig.kind is .Plain) || sig.errno || sig.variadic_from is .Some || !sig.callbacks.is_empty() { fail compiler.BodyGap { reason: "unsupported import ${sig.symbol}" } }
@@ -65,18 +104,17 @@ priv fn discover(m: compiler.BirModule, rows: Vec<u64>) -> Plan fails { compiler
             .View { elem } => pending.push(elem)
             .Str => p.sequences = true
             .Simd { lane: .U8, .. } => p.sequences = true
-            .Array { elem, .. } if is_byte(m, elem) || m.types[elem.to_u64()] is .Bool => p.sequences = true
             .Tuple { items } => {
                 for item in items { pending.push(item) }
                 p.shapes.insert(.Tuple(ty), Shape { fields: items.clone() })
             }
-            .Buf { elem } | .Slice { elem } => {
+            .Buf { elem } | .Slice { elem } | .Array { elem, .. } => {
                 let id = element_array(m, p, elem)?
                 if id == p.shapes.len() + 4 {
-                    if owns_buffer(m, elem)? { fail compiler.BodyGap { reason: "nested mutable buffer element" } }
                     p.references = true
                     pending.push(elem)
                 }
+                if id == p.shapes.len() + 6 { p.narrow_words = true }
                 p.sequences = true
             }
             .Struct { def } | .Enum { def } => {
@@ -89,6 +127,7 @@ priv fn discover(m: compiler.BirModule, rows: Vec<u64>) -> Plan fails { compiler
             _ => fail compiler.BodyGap { reason: "unsupported BIR type $ty" }
         }
     }
+    plan_copies(m, mut p, copies)?
     p
 }
 
@@ -101,7 +140,7 @@ priv fn owns_buffer(m: compiler.BirModule, ty: u32) -> bool fails { compiler.Bod
         let t = pending.pop() ?? break
         if !seen.insert(t) { continue }
         match m.types[t.to_u64()] {
-            .Buf => return true
+            .Buf | .Array => return true
             .Tuple { items } => for field_ty in items { pending.push(field_ty) }
             .Struct { def } | .Enum { def } => {
                 let shape = shape_for(m, def)?

@@ -58,6 +58,53 @@ pub fn copies(size: u64, pos: u64) -> i64 {
     items[pos].id * 2 + (if mask[pos] { 1 } else { 0 })
 }
 
+priv struct Group { labels: Vec<str>, count: u64 }
+
+priv fn append(mut labels: Vec<str>) {
+    labels.push("new")
+}
+
+@export("nested")
+pub fn nested(size: u64, pos: u64) -> u64 {
+    let groups: Vec<Group> = []
+    for i in 0..size { groups.push(Group { labels: ["old"], count: i }) }
+    let saved = groups.clone()
+    append(mut groups[pos].labels)
+    groups[pos].count = groups[pos].labels.len()
+    if saved[pos].labels.len() != 1 || groups[pos].labels[1] != "new" { return 0 }
+    saved[pos].count * 10 + groups[pos].count
+}
+
+@export("members")
+pub fn members(size: u64, step: u64) -> u64 {
+    let ids = Set.new<u64>()
+    for i in 0..size { ids.insert(i) }
+    let saved = ids.clone()
+    for i in 0..size {
+        if i % step == 0 && !ids.remove(i) { return 0 }
+    }
+    let total = 0u64
+    for i in 0..size {
+        if !saved.contains(i) { return 0 }
+        if ids.contains(i) { total += i + 1 }
+    }
+    total
+}
+
+priv const MASK: [u8; 4] = [255, 16, 0, 128]
+
+@export("fixed")
+pub fn fixed(index: u64) -> u64 {
+    let data = MASK
+    let saved = data.clone()
+    data[index] = 7
+    saved[index].to_u64() * 10 + data[index].to_u64()
+}
+
+@export("high")
+@budget(max_heap_allocs: 0)
+pub fn high(x: u64, y: u64) -> u64 { x.mul_hi(y) }
+
 @export("batch")
 pub fn batch(input: [u8], mut output: [u8]) -> i32 {
     let messages: Vec<Message> = try {

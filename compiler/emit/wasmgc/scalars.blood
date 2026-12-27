@@ -39,6 +39,31 @@ priv fn unary(mut out: binfmt.ByteSink, m: compiler.BirModule, ty: u32, kind: co
     }
 }
 
+// Split both factors into 32-bit halves. The middle term includes the
+// carry from the low product. Neither sum below exceeds a u64.
+priv fn half_product(mut out: binfmt.ByteSink, a: u64, b: u64, high_a: bool, high_b: bool) {
+    for (src, high) in [(a, high_a), (b, high_b)] {
+        get(mut out, src)
+        if high { out.push_bytes([0x42, 32, 0x88]) }
+        else { out.push_bytes([0xa7, 0xad]) }
+    }
+    out.push_u8(0x7e)
+}
+
+priv fn mul_high(mut out: binfmt.ByteSink, a: u64, b: u64, tmp: u64) {
+    half_product(mut out, a, b, false, false)
+    out.push_bytes([0x42, 32, 0x88])
+    half_product(mut out, a, b, true, false)
+    out.push_u8(0x7c)
+    set(mut out, tmp)
+    half_product(mut out, a, b, true, true)
+    get(mut out, tmp)
+    out.push_bytes([0x42, 32, 0x88, 0x7c])
+    half_product(mut out, a, b, false, true)
+    get(mut out, tmp)
+    out.push_bytes([0xa7, 0xad, 0x7c, 0x42, 32, 0x88, 0x7c])
+}
+
 priv fn binary(mut out: binfmt.ByteSink, m: compiler.BirModule, f: compiler.BirFunction, ty: u32, kind: compiler.BirBinOp, lhs: u32, rhs: u32, dst: u32) fails { compiler.BodyGap } {
     let scalar = match m.types[ty.to_u64()] {
         .Scalar { scalar } => scalar
@@ -52,6 +77,16 @@ priv fn binary(mut out: binfmt.ByteSink, m: compiler.BirModule, f: compiler.BirF
     let compare: u8 = if wide { 0x51 } else { 0x46 }
     let math: u8 = if wide { 0x7c } else { 0x6a }
     let sign: u8 = if signed { 0 } else { 1 }
+    if kind is .IntMulHigh && scalar is .U64 {
+        mul_high(mut out, a, b, reg(f, dst))
+        return
+    }
+    if kind is .ShlChecked || kind is .ShrChecked {
+        get(mut out, b)
+        constant(mut out, compiler.bit_width(scalar), wide)
+        out.push_u8(compare + 9)
+        guard(mut out)
+    }
     let opcode: u8 = match kind {
         .Eq => compare
         .Ne => compare + 1
@@ -67,8 +102,10 @@ priv fn binary(mut out: binfmt.ByteSink, m: compiler.BirModule, f: compiler.BirF
         .BitAnd => math + 7
         .BitOr => math + 8
         .BitXor => math + 9
-        .ShlInRange | .ShlWrap => math + 10
-        .ShrInRange | .ShrWrap => math + 11 + sign
+        .RotateLeft => math + 13
+        .RotateRight => math + 14
+        .ShlChecked | .ShlInRange | .ShlWrap => math + 10
+        .ShrChecked | .ShrInRange | .ShrWrap => math + 11 + sign
         _ => fail compiler.BodyGap { reason: "unsupported binary operation" }
     }
     if opcode >= math && compiler.bit_width(scalar) < 32 {
@@ -149,6 +186,7 @@ priv fn baked_value(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, de
                 }
                 gc(mut out, 8, p.shapes.len() + 2)
                 index(mut out, items.len())
+                fixed_sequence(mut out, p.shapes.len() + 2, items.len())
             }
             _ => fail compiler.BodyGap { reason: "unsupported constant" }
         }

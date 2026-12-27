@@ -15,21 +15,26 @@ The experiment supports records, variant matching, recursive enums and a subset
 of integer code. Checked 32-bit and 64-bit arithmetic includes addition,
 subtraction, multiplication, division, remainder and signed negation. As in
 Blood, both signed division and remainder trap on the minimum value and -1.
-The backend can construct, grow and copy vectors of 64-bit integers, bytes,
-booleans, strings and immutable records, tuples or enum values. Copies get
-independent storage. It can read borrowed slices, compare and concatenate
-UTF-8 strings, take views and read their bytes.
-It also supports byte buffers, tuples and the byte lane operations used by
-the standard library for UTF-8 validation and copying. Byte lanes currently
-use scalar loops over GC arrays. Mutable scalar and record parameters return their
-updated value as an extra internal Wasm result. The usual ownership and type
+It also supports unsigned 64-bit high multiplication, rotates and checked shifts.
+
+The backend can construct, grow and copy vectors of 32-bit and 64-bit integers,
+bytes, booleans, strings, records, tuples and enum values. Each BIR copy
+gets independent storage for mutable data, including vectors nested in
+records and other vectors. Immutable fields can share references. Updates
+to indexed record fields preserve the other fields. The backend also supports
+fixed arrays, borrowed slices, UTF-8 comparison, concatenation and views.
+Byte lane operations used by UTF-8 validation, copying and sets currently
+use scalar loops over GC arrays. Mutable scalar, record and buffer parameters
+return their updated value as an extra internal Wasm result. Ownership and type
 checks run before emission. Failure branches stay in the generated control flow.
 A Wasm trap carries no Blood diagnostic payload in this backend.
 
 Unsupported operations fail the build. These include arbitrary C bindings, linear
-resources, exported mutable scalar parameters, arena allocation, allocation budgets,
-floating point, nested mutable vectors and most standard library operations. No automatic
-fallback to the linear-memory backend occurs.
+resources, exported mutable scalar parameters, arena allocation, floating point,
+repeated initialization with a mutable element and many standard library operations.
+Allocation budgets require a proof that the function and its direct and transitive
+callees use only scalars and no imports. Work and runtime budgets are unsupported.
+There is no automatic fallback to the linear-memory backend.
 
 ## Host calls
 
@@ -111,8 +116,9 @@ a borrowed vector slice after growth. Run the driver tests separately with
 
 The [packet fixture](packets/src/packets.blood) exercises derived `bind.Pack`
 codecs, invalid packets, output bounds, equality of UTF-8 views at different
-offsets, a string copied from a mutable slice, vector copies followed by
-mutations, and decoding batches of records. From the same directory
+offsets, a string copied from a mutable slice, nested copies followed by
+mutations, fixed byte constants, set growth and removal, high multiplication
+and decoding batches of records. From the same directory
 with the same compiler and work directory, run
 
 ```sh

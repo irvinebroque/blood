@@ -1,0 +1,88 @@
+namespace blood.wasmgc
+
+// Each mutable type reached by a BIR copy gets one private Wasm function.
+// The worklist also handles recursive records without expanding them inline.
+priv fn plan_copies(m: compiler.BirModule, mut p: Plan, roots: Vec<u32>) fails { compiler.BodyGap } {
+    let pending = roots.clone()
+    let seen = Set.new<u32>()
+    while !pending.is_empty() {
+        let ty = pending.pop() ?? break
+        if !seen.insert(ty) || !owns_buffer(m, ty)? { continue }
+        p.copies.insert(ty, p.imports.len() + p.functions.len() + p.copies.len())
+        match m.types[ty.to_u64()] {
+            .Buf { elem } | .Array { elem, .. } => pending.push(elem)
+            .Struct | .Enum | .Tuple => {
+                let shape = p.shapes.values_view()[record_index(m, p, ty)?]
+                for field_ty in shape.fields { pending.push(field_ty) }
+            }
+            _ => fail compiler.BodyGap { reason: "unsupported mutable copy" }
+        }
+    }
+}
+
+priv fn copy_call(mut out: binfmt.ByteSink, p: Plan, ty: u32) {
+    if p.copies.get_cloned(ty) is .Some(id) {
+        out.push_u8(0x10)
+        index(mut out, id)
+    }
+}
+
+priv fn copy_array(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, ty: u32, elem: u32) fails { compiler.BodyGap } {
+    let id = array_id(m, p, ty)?
+    // Local 1 holds the new data array. The fresh descriptor remains on
+    // the stack while the loop replaces any mutable elements in the copy.
+    copy_sequence(mut out, id, 0, .None, 1)
+    if !p.copies.contains(elem) { return }
+    out.push_bytes([2, 0x40, 3, 0x40])
+    get(mut out, 2)
+    part(mut out, id, 0, 2)
+    out.push_bytes([0x4f, 0x0d, 1])
+    for _ in 0..2 {
+        get(mut out, 1)
+        cast_ref(mut out, id)
+        get(mut out, 2)
+    }
+    gc(mut out, 11, id)
+    cast_ref(mut out, record_index(m, p, elem)?)
+    copy_call(mut out, p, elem)
+    gc(mut out, 14, id)
+    get(mut out, 2)
+    out.push_bytes([0x41, 1, 0x6a])
+    set(mut out, 2)
+    out.push_bytes([0x0c, 0, 0x0b, 0x0b])
+}
+
+priv fn copy_helpers(mut types: binfmt.ByteSink, mut funcs: binfmt.ByteSink, mut code: binfmt.ByteSink, m: compiler.BirModule, p: Plan, heaps: u64) fails { compiler.BodyGap } {
+    for ty in p.copies.keys_view() {
+        types.push_u8(0x60)
+        for _ in 0..2 {
+            types.push_u8(1)
+            write_type(mut types, m, p, ty)?
+        }
+        index(mut funcs, heaps + (p.copies.get(ty) ?? fail compiler.BodyGap { reason: "missing copy helper" }))
+        let body = binfmt.ByteSink.new()
+        body.push_bytes([2, 1, 0x6d, 1, 0x7f])
+        // Inactive fields of flattened variants hold null references.
+        get(mut body, 0)
+        body.push_bytes([0xd1, 4, 0x40])
+        get(mut body, 0)
+        body.push_bytes([0x0f, 0x0b])
+        match m.types[ty.to_u64()] {
+            .Buf { elem } | .Array { elem, .. } => copy_array(mut body, m, p, ty, elem)?
+            _ => {
+                let id = record_index(m, p, ty)?
+                let shape = p.shapes.values_view()[id]
+                let tag = !shape.starts.is_empty()
+                if tag { get(mut body, 0); field(mut body, id, 0) }
+                for i in 0..shape.fields.len() {
+                    get(mut body, 0)
+                    field(mut body, id, if tag { i + 1 } else { i })
+                    copy_call(mut body, p, shape.fields[i])
+                }
+                gc(mut body, 0, id)
+            }
+        }
+        body.push_u8(0x0b)
+        blob(mut code, body.view())
+    }
+}
