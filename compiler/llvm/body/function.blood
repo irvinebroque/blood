@@ -214,10 +214,12 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     let homes = home_function(m, mut e.memo, c, ops)
     if has_cont_req {
         for ri in 0u64..homes.regs.len() {
-            if !(homes.regs[ri] is RegHome.Dead || homes.regs[ri] is RegHome.BorrowPlace) { homes.regs[ri] = RegHome.ScratchAlloca }
+            if !(homes.regs[ri] is RegHome.Dead) { homes.regs[ri] = RegHome.ScratchAlloca }
         }
         for si in 0u64..homes.slots.len() {
-            if homes.slots[si] is SlotHome.SretOut || homes.slots[si] is SlotHome.Join { homes.slots[si] = SlotHome.Own }
+            if homes.slots[si] is SlotHome.SretOut || homes.slots[si] is SlotHome.Join || homes.slots[si] is SlotHome.BorrowPtr {
+                homes.slots[si] = SlotHome.Own
+            }
         }
         homes.lifetimes = []
         homes.buf_pushes = []

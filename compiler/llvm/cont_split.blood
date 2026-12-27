@@ -259,7 +259,9 @@ pub fn cont_bind_emit_plan(
                 let su: u64 = id.to_u64()
                 if su >= ns { fail BodyGap { reason: "spilled slot $id out of range" } }
                 let ty: u32 = c.f.slots[su].ty
-                if fld.ty != ty || fld.size != type_size_align(m, mut memo.abi, ty).size {
+                let is_indirect: bool = su < fe.frame.slots.len() && fe.frame.slots[su] is SlotStorage.IndirectPtr
+                let want_size: u64 = if is_indirect { pal } else { type_size_align(m, mut memo.abi, ty).size }
+                if fld.ty != ty || fld.size != want_size {
                     fail BodyGap { reason: "spilled slot $id field type/size mismatches slot layout" }
                 }
                 if fld.size > 0u64 && slot_cells[su].ptr.len() == 0u64 {

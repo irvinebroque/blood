@@ -862,4 +862,105 @@ test "frame_layout: wasm config allows clean slice ByPlace repass, destructured 
     ], 2u32)], Option.Some(own_cl_bad))
     let l_cl_bad = frame_layout_run(m, mut memo2, f_cl_bad, [SuspendCallSite { fn_def: d_cl_bad, block_id: 0u32, inst_idx: 4u32 }], cfg)
     assert l_cl_bad.has_errors && fl_t_has_issue(l_cl_bad, FrameIssueKind.CallBoundaryBorrow)
+
+    // 6. Clean non-owning heap-element borrow (`counted_borrow` slot from `Vec` element) across a
+    //    suspend spills as `FrameOwnershipKind.Static` (no `drop_on_interrupt` / `needs_zero_on_spill`
+    //    double-free), while a stack `View` borrow (`LendPlace`) is still rejected.
+    let t_str: u32 = m.types.len().to_u32(); m.types.push(BirTypeNode.Str)
+    let t_vstr: u32 = m.types.len().to_u32(); m.types.push(BirTypeNode.Buf { elem: t_str })
+    let t_view_u64: u32 = m.types.len().to_u32(); m.types.push(BirTypeNode.View { elem: t_u64 })
+    let memo3 = abi_memo(m)
+    let d_bor_ok: u32 = fl_t_ref(mut m, "demo.borrowed_elem_ok")
+    let own_bor_ok = fl_t_plain_own(5u64, 2u64, [6u64])
+    own_bor_ok.regs[1u64].borrowed = true
+    own_bor_ok.slots[0u64].borrowed = true
+    own_bor_ok.slots[1u64].borrowed = true
+    own_bor_ok.blocks[0u64].entry = [SlotState.Init, SlotState.Uninit]
+    own_bor_ok.blocks[0u64].insts[2u64].changes = [SlotChange { slot: 1u32, state: SlotState.Init }]
+    let f_bor_ok = fl_t_fn(d_bor_ok, t_unit, [t_u64, t_str, t_unit, t_str, t_unit], [
+        BirSlot { id: 0u32, name: "xs", ty: t_vstr, kind: BirSlotKind.ParamBorrow },
+        BirSlot { id: 1u32, name: "elem", ty: t_str, kind: BirSlotKind.Local },
+    ], [BirParam { name: "xs", slot: 0u32, ty: t_vstr, convention: ParamConvention.Read }], [fl_t_ret(0u32, [
+        fl_t_c64(0u32, 0u64),
+        fl_t_inst(BirOp.BufGet { dst: 1u32, source: BirBufRead.Place { place: BirPlace { root: 0u32, projections: [] } }, index: 0u32, bounds: Bounds.Checked, take: false }),
+        fl_t_inst(BirOp.StorePlace { place: BirPlace { root: 1u32, projections: [] }, src: 1u32 }),
+        fl_t_inst(BirOp.Call { dst: 2u32, callee: d_eat_lin, args: [] }),
+        fl_t_inst(BirOp.LoadPlace { dst: 3u32, place: BirPlace { root: 1u32, projections: [] } }),
+        fl_t_inst(BirOp.BlackBox { dst: 4u32, ty: t_str, src: 3u32 }),
+    ], 2u32)], Option.Some(own_bor_ok))
+    let l_bor_ok = frame_layout_run(m, mut memo3, f_bor_ok, [SuspendCallSite { fn_def: d_bor_ok, block_id: 0u32, inst_idx: 3u32 }], cfg)
+    assert !l_bor_ok.has_errors && l_bor_ok.emit_ready
+    assert fl_t_find_slot(l_bor_ok, 0u64, 1u32) is Option.Some {
+        value: FrameField { ownership: FrameOwnershipKind.Static, needs_zero_on_spill: false, drop_on_interrupt: false, .. }
+    }
+
+    let d_bor_bad: u32 = fl_t_ref(mut m, "demo.stack_view_bad")
+    let own_bor_bad = fl_t_plain_own(5u64, 2u64, [6u64])
+    own_bor_bad.regs[1u64].borrowed = true
+    own_bor_bad.slots[1u64].borrowed = true
+    own_bor_bad.blocks[0u64].insts[1u64].changes = [SlotChange { slot: 0u32, state: SlotState.Init }]
+    own_bor_bad.blocks[0u64].insts[3u64].changes = [SlotChange { slot: 1u32, state: SlotState.Init }]
+    let f_bor_bad = fl_t_fn(d_bor_bad, t_unit, [t_u64, t_view_u64, t_unit, t_view_u64, t_unit], [
+        BirSlot { id: 0u32, name: "x", ty: t_u64, kind: BirSlotKind.Local },
+        BirSlot { id: 1u32, name: "r", ty: t_view_u64, kind: BirSlotKind.Local },
+    ], [], [fl_t_ret(0u32, [
+        fl_t_c64(0u32, 9u64),
+        fl_t_inst(BirOp.StorePlace { place: BirPlace { root: 0u32, projections: [] }, src: 0u32 }),
+        fl_t_inst(BirOp.LendPlace { dst: 1u32, place: BirPlace { root: 0u32, projections: [] } }),
+        fl_t_inst(BirOp.StorePlace { place: BirPlace { root: 1u32, projections: [] }, src: 1u32 }),
+        fl_t_inst(BirOp.Call { dst: 2u32, callee: d_eat_lin, args: [] }),
+        fl_t_inst(BirOp.LoadPlace { dst: 3u32, place: BirPlace { root: 1u32, projections: [] } }),
+    ], 2u32)], Option.Some(own_bor_bad))
+    let l_bor_bad = frame_layout_run(m, mut memo3, f_bor_bad, [SuspendCallSite { fn_def: d_bor_bad, block_id: 0u32, inst_idx: 4u32 }], cfg)
+    assert l_bor_bad.has_errors && fl_t_has_issue(l_bor_bad, FrameIssueKind.BorrowedSlotAcrossSuspend)
+
+    // 7. StorePlace into a non-owning borrowed slot (`own.slots[s].borrowed`) in a successor block
+    //    after a suspend does not keep that slot live backwards across the suspend (both fixpoint
+    //    and intra-block snapshot passes), even if its type `needs_drop`.
+    let d_dead_bor: u32 = fl_t_ref(mut m, "demo.dead_borrowed_loop_slot")
+    let own_db = fl_t_plain_own(3u64, 1u64, [1u64, 3u64])
+    own_db.slots[0u64].borrowed = true
+    own_db.blocks[0u64].entry = [SlotState.Maybe]
+    own_db.blocks[1u64].entry = [SlotState.Maybe]
+    own_db.blocks[1u64].insts[1u64].changes = [SlotChange { slot: 0u32, state: SlotState.Init }]
+    let f_db = fl_t_fn(d_dead_bor, t_unit, [t_unit, t_str, t_unit], [
+        BirSlot { id: 0u32, name: "resp", ty: t_str, kind: BirSlotKind.Local },
+    ], [], [
+        BirBlock {
+            id: 0u32,
+            label: "b0",
+            insts: [fl_t_inst(BirOp.Call { dst: 0u32, callee: d_eat_lin, args: [] })],
+            term: BirTerminator.Jump { target: 1u32 },
+            loop_origin: Option.None,
+        },
+        fl_t_ret(1u32, [
+            fl_t_inst(BirOp.StrConst { dst: 1u32, value: "" }),
+            fl_t_inst(BirOp.StorePlace { place: BirPlace { root: 0u32, projections: [] }, src: 1u32 }),
+            fl_t_inst(BirOp.BlackBox { dst: 2u32, ty: t_str, src: 1u32 }),
+        ], 0u32),
+    ], Option.Some(own_db))
+    let l_db = frame_layout_run(m, mut memo3, f_db, [SuspendCallSite { fn_def: d_dead_bor, block_id: 0u32, inst_idx: 0u32 }], cfg)
+    assert !l_db.has_errors && l_db.emit_ready
+    assert fl_t_find_slot(l_db, 0u64, 0u32) is Option.None
+
+    // 8. Negative control: BufSlice on a stack fixed-size array (`BirTypeNode.Array`) across a
+    //    suspend is strictly rejected (unlike heap `BirTypeNode.Buf`).
+    let t_arr4: u32 = m.types.len().to_u32(); m.types.push(BirTypeNode.Array { elem: t_u8, len: 4u32 })
+    let memo4 = abi_memo(m)
+    let d_arr_sl: u32 = fl_t_ref(mut m, "demo.stack_array_slice_bad")
+    let own_as = fl_t_plain_own(5u64, 2u64, [5u64])
+    own_as.blocks[0u64].entry = [SlotState.Init, SlotState.Uninit]
+    own_as.blocks[0u64].insts[2u64].changes = [SlotChange { slot: 1u32, state: SlotState.Init }]
+    let f_as = fl_t_fn(d_arr_sl, t_unit, [t_u64, t_slice, t_unit, t_slice, t_unit], [
+        BirSlot { id: 0u32, name: "arr", ty: t_arr4, kind: BirSlotKind.Local },
+        BirSlot { id: 1u32, name: "sl", ty: t_slice, kind: BirSlotKind.Local },
+    ], [], [fl_t_ret(0u32, [
+        fl_t_c64(0u32, 0u64),
+        fl_t_inst(BirOp.BufSlice { dst: 1u32, elem_ty: t_u8, place: BirPlace { root: 0u32, projections: [] }, start: 0u32, end: 0u32, writable: false, bounds: Bounds.Checked }),
+        fl_t_inst(BirOp.StorePlace { place: BirPlace { root: 1u32, projections: [] }, src: 1u32 }),
+        fl_t_inst(BirOp.Call { dst: 2u32, callee: d_eat_lin, args: [] }),
+        fl_t_inst(BirOp.LoadPlace { dst: 3u32, place: BirPlace { root: 1u32, projections: [] } }),
+    ], 2u32)], Option.Some(own_as))
+    let l_as = frame_layout_run(m, mut memo4, f_as, [SuspendCallSite { fn_def: d_arr_sl, block_id: 0u32, inst_idx: 3u32 }], cfg)
+    assert l_as.has_errors && fl_t_has_issue(l_as, FrameIssueKind.BorrowedSlotAcrossSuspend)
 }

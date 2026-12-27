@@ -401,6 +401,18 @@ priv fn fl_place_has_deref(place: BirPlace) -> bool {
     false
 }
 
+priv fn fl_place_is_heap_buf(m: BirModule, f: BirFunction, place: BirPlace) -> bool {
+    let base: u32 = place_ty(f, place)
+    let bu: u64 = base.to_u64()
+    if bu >= m.types.len() { return false }
+    let eff: u32 = match m.types[bu] {
+        BirTypeNode.View { elem } => elem,
+        _ => base,
+    }
+    let eu: u64 = eff.to_u64()
+    eu < m.types.len() && (m.types[eu] is BirTypeNode.Buf)
+}
+
 /// Linear-time `O(T + E)` borrow and linearity reachability tables over `m.types` via
 /// [[csr_sccs]] (handles arbitrary shared cyclic type graphs without exponential traversal).
 priv fn fl_compute_type_tables(m: BirModule, memo: AbiMemo) -> (Vec<bool>, Vec<bool>) {
@@ -1021,7 +1033,8 @@ priv fn fl_step_forward_inst(
                 | BirOp.BufStrView { dst, place, .. } => {
                     let su: u64 = place.root.to_u64()
                     let base_t: u8 = if su < ns { fl_raw_taint(slot_taint[su]) } else { TAINT_CLEAN }
-                    let slice_t: u8 = if cfg.allow_param_borrows { base_t } else { fl_combine_taint(TAINT_TYPED_BORROW, base_t) }
+                    let heap_buf: bool = cfg.allow_param_borrows && fl_place_is_heap_buf(m, f, place)
+                    let slice_t: u8 = if heap_buf { base_t } else { fl_combine_taint(TAINT_TYPED_BORROW, base_t) }
                     fl_bump_reg_taint(mut reg_taint, dst, slice_t, mut reg_changed)
                 },
                 BirOp.StrSlice { dst, src, .. } => {
@@ -1032,7 +1045,8 @@ priv fn fl_step_forward_inst(
                         Option.Some(own) => {
                             if own.regs[du].borrowed {
                                 if !reg_static[du] {
-                                    fl_bump_reg_taint(mut reg_taint, dst, fl_combine_taint(TAINT_TYPED_BORROW, src_t), mut reg_changed)
+                                    let slice_t: u8 = if cfg.allow_param_borrows { src_t } else { fl_combine_taint(TAINT_TYPED_BORROW, src_t) }
+                                    fl_bump_reg_taint(mut reg_taint, dst, slice_t, mut reg_changed)
                                 }
                             } else {
                                 // Owned copy (`str_slice_v2`): independent of source lifetime.
@@ -1051,7 +1065,8 @@ priv fn fl_step_forward_inst(
                     let su: u64 = src.to_u64()
                     let src_t: u8 = if su < nr { reg_taint[su] } else { TAINT_CLEAN }
                     if !reg_static[du] {
-                        fl_bump_reg_taint(mut reg_taint, dst, fl_combine_taint(TAINT_TYPED_BORROW, src_t), mut reg_changed)
+                        let slice_t: u8 = if cfg.allow_param_borrows && has_counted { src_t } else { fl_combine_taint(TAINT_TYPED_BORROW, src_t) }
+                        fl_bump_reg_taint(mut reg_taint, dst, slice_t, mut reg_changed)
                     }
                 },
                 BirOp.LoadPlace { dst, place } => {
@@ -1542,7 +1557,7 @@ priv fn fl_layout_run_with(
                 | BirOp.RtSliceFromParts { dst, place, .. } => fl_push_borrow_dep(mut borrow_deps, dst, place.root),
                 BirOp.BufSlice { dst, place, .. }
                 | BirOp.BufStrView { dst, place, .. } => {
-                    if !cfg.allow_param_borrows { fl_push_borrow_dep(mut borrow_deps, dst, place.root) }
+                    if !(cfg.allow_param_borrows && fl_place_is_heap_buf(m, f, place)) { fl_push_borrow_dep(mut borrow_deps, dst, place.root) }
                 },
                 BirOp.MakeStackFn { dst, captures, .. } => {
                     for a in captures {
@@ -1809,7 +1824,7 @@ priv fn fl_layout_run_with(
         if f.counted is Option.Some(own) {
             for s in 0u64..ns {
                 st_in[s] = fl_slot_state_code(own.blocks[0u64].entry[s])
-                if own.slots[s].borrowed && fl_type_is_borrowed_carrier(m, f.slots[s].ty) {
+                if own.slots[s].borrowed && fl_type_is_borrowed_carrier(m, f.slots[s].ty) && !(cfg.allow_param_borrows && slot_is_ref[s]) {
                     taint_in[s] = 1u8
                 }
             }
@@ -2103,8 +2118,9 @@ priv fn fl_layout_run_with(
                     BirOp.StorePlace { place, .. } => {
                         let su: u64 = place.root.to_u64()
                         if place.projections.len() == 0u64 && !slot_is_ref[su] {
+                            let s_bor: bool = match f.counted { Option.Some(own) => own.slots[su].borrowed, Option.None => false }
                             fl_bit_clear(mut tmp_rs, 0u64, su)
-                            if slot_needs_drop[su] { fl_bit_set(mut tmp_s, 0u64, su) } else { fl_bit_clear(mut tmp_s, 0u64, su) }
+                            if slot_needs_drop[su] && !s_bor { fl_bit_set(mut tmp_s, 0u64, su) } else { fl_bit_clear(mut tmp_s, 0u64, su) }
                         } else {
                             fl_bit_set(mut tmp_s, 0u64, su)
                             fl_bit_set(mut tmp_rs, 0u64, su)
@@ -2243,8 +2259,9 @@ priv fn fl_layout_run_with(
                 BirOp.StorePlace { place, .. } => {
                     let su: u64 = place.root.to_u64()
                     if place.projections.len() == 0u64 && !slot_is_ref[su] {
+                        let s_bor: bool = match f.counted { Option.Some(own) => own.slots[su].borrowed, Option.None => false }
                         fl_bit_clear(mut tmp_rs, 0u64, su)
-                        if slot_needs_drop[su] { fl_bit_set(mut tmp_s, 0u64, su) } else { fl_bit_clear(mut tmp_s, 0u64, su) }
+                        if slot_needs_drop[su] && !s_bor { fl_bit_set(mut tmp_s, 0u64, su) } else { fl_bit_clear(mut tmp_s, 0u64, su) }
                     } else {
                         fl_bit_set(mut tmp_s, 0u64, su)
                         fl_bit_set(mut tmp_rs, 0u64, su)
@@ -2517,8 +2534,8 @@ priv fn fl_layout_run_with(
                 Option.None => false,
             }
             let is_tls: bool = rt == TAINT_TLS
-            let is_safe_repass: bool = cfg.allow_param_borrows && rt == TAINT_CLEAN
-                && ((m.types[ty.to_u64()] is BirTypeNode.Slice) || (m.types[ty.to_u64()] is BirTypeNode.Str) || (m.types[ty.to_u64()] is BirTypeNode.Closure))
+            let is_safe_repass: bool = cfg.allow_param_borrows && has_counted && rt == TAINT_CLEAN
+                && (!reg_has_borrow_ty[ri] || (m.types[ty.to_u64()] is BirTypeNode.Slice) || (m.types[ty.to_u64()] is BirTypeNode.Closure))
             let is_borrow: bool = is_tls || rt != TAINT_CLEAN || (counted_borrow && !is_safe_repass) || (reg_has_borrow_ty[ri] && !is_stat && !is_safe_repass)
             if is_tls {
                 issues.push(FrameIssue { kind: FrameIssueKind.TlsAddrAcrossSuspend, site: sc, item, detail: ty.to_u64() })
@@ -2641,9 +2658,9 @@ priv fn fl_layout_run_with(
             let st_t: u8 = site_taint[srow + si]
             let is_lending: bool = s.ownership is BirSlotOwn.LendingTemp
             let is_tls: bool = st_t == TAINT_TLS
-            let is_safe_slice_slot: bool = cfg.allow_param_borrows && st_t == TAINT_CLEAN
-                && ((m.types[s.ty.to_u64()] is BirTypeNode.Slice) || (m.types[s.ty.to_u64()] is BirTypeNode.Closure))
-            let is_borrow: bool = is_ref || (is_lending && !is_safe_slice_slot) || (counted_borrow && !is_safe_slice_slot) || (slot_has_borrow_ty[si] && !is_safe_slice_slot) || st_t != TAINT_CLEAN
+            let is_safe_borrowed_slot: bool = cfg.allow_param_borrows && has_counted && st_t == TAINT_CLEAN
+                && (!slot_has_borrow_ty[si] || (m.types[s.ty.to_u64()] is BirTypeNode.Slice) || (m.types[s.ty.to_u64()] is BirTypeNode.Closure))
+            let is_borrow: bool = is_ref || (is_lending && !is_safe_borrowed_slot) || (counted_borrow && !is_safe_borrowed_slot) || (slot_has_borrow_ty[si] && !is_safe_borrowed_slot) || st_t != TAINT_CLEAN
             if is_tls {
                 issues.push(FrameIssue { kind: FrameIssueKind.TlsAddrAcrossSuspend, site: sc, item, detail: s.ty.to_u64() })
             } else if is_borrow {
@@ -2655,6 +2672,8 @@ priv fn fl_layout_run_with(
             let is_maybe: bool = st_code == 2u8
             let own_kind: FrameOwnershipKind = if is_borrow {
                 FrameOwnershipKind.Borrowed
+            } else if counted_borrow {
+                FrameOwnershipKind.Static
             } else if slot_is_linear[si] {
                 if is_maybe { FrameOwnershipKind.LinearMaybe } else { FrameOwnershipKind.Linear }
             } else if slot_needs_drop[si] {
@@ -2662,7 +2681,7 @@ priv fn fl_layout_run_with(
             } else {
                 FrameOwnershipKind.Copy
             }
-            if tl.size == 0u64 && (own_kind is FrameOwnershipKind.Copy || own_kind is FrameOwnershipKind.Borrowed) {
+            if tl.size == 0u64 && (own_kind is FrameOwnershipKind.Copy || own_kind is FrameOwnershipKind.Static || own_kind is FrameOwnershipKind.Borrowed) {
                 continue
             }
             let df_bit: Option<u32> = if own_kind is FrameOwnershipKind.OwnedMaybe || own_kind is FrameOwnershipKind.LinearMaybe {
@@ -2689,7 +2708,7 @@ priv fn fl_layout_run_with(
                 align: if tl.size == 0u64 { 1u64 } else { tl.align },
                 ty: s.ty,
                 ownership: own_kind,
-                needs_zero_on_spill: nz && !(own_kind is FrameOwnershipKind.Copy || own_kind is FrameOwnershipKind.Borrowed),
+                needs_zero_on_spill: nz && !(own_kind is FrameOwnershipKind.Copy || own_kind is FrameOwnershipKind.Static || own_kind is FrameOwnershipKind.Borrowed),
                 drop_on_interrupt: dropped_at_return(s) && (own_kind is FrameOwnershipKind.Owned || own_kind is FrameOwnershipKind.OwnedMaybe),
                 drop_flag_bit: df_bit,
             })
