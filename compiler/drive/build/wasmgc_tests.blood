@@ -103,3 +103,39 @@ test "wasmgc named packet entries require a public function returning owned byte
         }
     }
 }
+
+test "wasmgc lowers consumed linear values and rejects a discarded handle" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "blood-linear")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let src = """
+            namespace app
+            pub linear struct Handle { priv token: i32 }
+            pub linear enum Reply { Open(Handle), Closed }
+            priv fn finish(move reply: Reply) -> i32 {
+                match reply {
+                    .Open(handle) => { let Handle { token } = move handle; token },
+                    .Closed => -1,
+                }
+            }
+            @export("value")
+            pub fn value(token: i32) -> i32 {
+                finish(Reply.Open(Handle { token }))
+            }
+            """
+        let out = "$dir/out.wasm"
+        let inv = tgt_inv("$dir/db", Command.Build { entry: "app", out: out.clone(), kind: .CDylib, target: "wasmgc" })
+        tgt_lib_app(root, ["value"], [("lib.blood", src)])?
+        let built = tgt_run(inv, root)?
+        assert built.code == 0
+        let first = std.sys.Fs.read(out)?
+        assert bp_wasm_magic(first.view_of())
+        let bad = "namespace app\npub linear struct Handle { priv token: i32 }\n@export(\"value\") pub fn value(token: i32) -> i32 { let handle = Handle { token }; token }\n"
+        tgt_lib_app(root, ["value"], [("lib.blood", bad)])?
+        let rejected = tgt_run(inv, root)?
+        assert rejected.code != 0
+        assert rejected.text.contains("linear_not_consumed")
+        assert std.sys.Fs.read(out)? == first
+    }
+}

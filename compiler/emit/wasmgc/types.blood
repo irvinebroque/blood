@@ -182,17 +182,19 @@ priv fn owns_buffer(m: compiler.BirModule, ty: u32) -> bool fails { compiler.Bod
 }
 
 priv fn shape_for(m: compiler.BirModule, def: u32) -> Shape fails { compiler.BodyGap } {
+    // Ownership checking has already required a consuming operation on
+    // each path for linear values. Those calls remain in BIR. Their fields
+    // use the same GC representation and require no implicit finalizer.
     for s in m.structs {
         if s.def == def {
             // Private GC objects preserve logical fields. BIR layout queries
             // still use the target ABI and no record crosses FFI by value.
-            if s.linear || (s.interior_mut && s.fields.len() != 1) || s.repr is .Union { fail compiler.BodyGap { reason: "unsupported resource, union or interior mutability" } }
+            if (s.interior_mut && s.fields.len() != 1) || s.repr is .Union { fail compiler.BodyGap { reason: "unsupported union or interior mutability" } }
             return Shape { cell: s.interior_mut, fields: [f.ty for f in s.fields] }
         }
     }
     for e in m.enums {
         if e.def != def { continue }
-        if e.linear { fail compiler.BodyGap { reason: "unsupported linear enum" } }
         let shape = Shape {}
         for variant in e.variants {
             shape.starts.push(shape.fields.len())
