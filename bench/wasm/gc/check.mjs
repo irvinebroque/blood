@@ -69,6 +69,30 @@ export function checkPackets(module) {
     bytes.forEach((value, i) => e.blood_gc_set(data, i, value));
     return data;
   }
+  // Use byte access as the independent oracle, including unaligned spans
+  // and a high bit set in the i32 returned to JS.
+  for (let size = 0; size <= 9; size++) {
+    for (let offset = -1; offset <= size; offset++) {
+      const bytes = Uint8Array.from({ length: size }, (_, i) => (i * 37 + 119) & 255);
+      const data = packet(bytes);
+      if (offset >= 0 && offset + 4 <= size) {
+        const view = new DataView(bytes.buffer);
+        check(e.blood_gc_load_u32(data, offset) === view.getInt32(offset, true));
+        e.blood_gc_store_u32(data, offset, 0xff80ab01);
+        view.setUint32(offset, 0xff80ab01, true);
+      } else {
+        for (const action of [e.blood_gc_load_u32, e.blood_gc_store_u32]) {
+          try {
+            action(data, offset, 0);
+            throw new Error('expected a word bounds trap');
+          } catch (error) {
+            if (!(error instanceof WebAssembly.RuntimeError)) throw error;
+          }
+        }
+      }
+      check(bytes.every((value, i) => e.blood_gc_get(data, i) === value));
+    }
+  }
   function varint(value) {
     const bytes = [];
     while (value > 127n) {

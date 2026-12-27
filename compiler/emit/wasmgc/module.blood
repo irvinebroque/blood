@@ -80,7 +80,7 @@ priv fn encode(m: compiler.BirModule, roots: Set<u32>, allow_imports: bool) -> V
     for i in rows {
         if roots.contains(m.functions[i].def) && packet_export(m, m.functions[i].function) { p.packets = true }
     }
-    let helpers = if p.packets { 4u64 } else { 0u64 }
+    let helpers = if p.packets { packet_names().len() } else { 0u64 }
     if !allow_imports && !p.imports.is_empty() { fail compiler.BodyGap { reason: "imports require --allow-undefined" } }
     let types = binfmt.ByteSink.new()
     let imports = binfmt.ByteSink.new()
