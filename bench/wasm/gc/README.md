@@ -16,7 +16,7 @@ of integer code. Checked 32-bit and 64-bit arithmetic includes addition,
 subtraction, multiplication, division, remainder and signed negation. As in
 Blood, both signed division and remainder trap on the minimum value and -1.
 The backend can construct and grow owned vectors of 64-bit integers, read
-borrowed slices, concatenate UTF-8 strings, take views and read their bytes.
+borrowed slices, compare and concatenate UTF-8 strings, take views and read their bytes.
 It also supports byte buffers, tuples and the byte lane operations used by
 the standard library for UTF-8 validation and copying. Byte lanes currently
 use scalar loops over GC arrays. Mutable record parameters return their
@@ -85,8 +85,9 @@ a borrowed vector slice after growth. Run the driver tests separately with
 `blood test compiler/drive/build/wasmgc_tests.blood` from the repository root.
 
 The [packet fixture](packets/src/packets.blood) exercises derived `bind.Pack`
-codecs, invalid packets, output bounds and a string copied from a mutable
-slice. From the same directory with the same compiler and work directory, run
+codecs, invalid packets, output bounds, equality of UTF-8 views at different
+offsets and a string copied from a mutable slice. From the same directory
+with the same compiler and work directory, run
 
 ```sh
 cp -R packets "$work/"

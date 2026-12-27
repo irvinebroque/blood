@@ -1,4 +1,4 @@
 Package {
     name: "packets"
-    ffi: Ffi { symbols: ["roundtrip", "snapshot"] }
+    ffi: Ffi { symbols: ["roundtrip", "snapshot", "same"] }
 }

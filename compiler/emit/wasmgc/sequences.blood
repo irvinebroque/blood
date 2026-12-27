@@ -40,6 +40,37 @@ priv fn read_at(mut out: binfmt.ByteSink, id: u64, source: u64, pos: u64, byte: 
     gc(mut out, if byte { 13 } else { 11 }, id)
 }
 
+// String equality compares exactly the bytes in the two views. Both may
+// have nonzero offsets, and equal strings need not share a backing array.
+priv fn equal_text(mut out: binfmt.ByteSink, id: u64, left: u64, right: u64, pos: u64, dst: u64) {
+    part(mut out, id, left, 2)
+    part(mut out, id, right, 2)
+    out.push_u8(0x46)
+    set(mut out, dst)
+    get(mut out, dst)
+    out.push_bytes([4, 0x40])
+    constant(mut out, 0, false)
+    set(mut out, pos)
+    out.push_bytes([3, 0x40])
+    get(mut out, pos)
+    part(mut out, id, left, 2)
+    out.push_bytes([0x4f, 0x0d, 1])
+    for source in [left, right] {
+        part(mut out, id, source, 0)
+        part(mut out, id, source, 1)
+        get(mut out, pos)
+        out.push_u8(0x6a)
+        gc(mut out, 13, id)
+    }
+    out.push_u8(0x46)
+    set(mut out, dst)
+    get(mut out, pos)
+    out.push_bytes([0x41, 1, 0x6a])
+    set(mut out, pos)
+    get(mut out, dst)
+    out.push_bytes([0x0d, 0, 0x0b, 0x0b])
+}
+
 priv fn check_boundary(mut out: binfmt.ByteSink, id: u64, source: u64, pos: u64) {
     get(mut out, pos)
     get(mut out, source)
@@ -161,6 +192,10 @@ priv fn sequence(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: co
             constant(mut out, value.len(), false)
             gc(mut out, 0, text + 1)
             dst
+        }
+        .StrEq { dst, lhs, rhs } => {
+            equal_text(mut out, text, reg(f, lhs), reg(f, rhs), tmp + 2, reg(f, dst))
+            return
         }
         .StrConcat { dst, lhs, rhs } => { owned_string(mut out, text, reg(f, lhs), .Some(reg(f, rhs)), tmp); dst }
         .StrSlice { dst, src, start, end, .. } => { subrange(mut out, text, reg(f, src), reg(f, start), reg(f, end), true); dst }

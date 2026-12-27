@@ -64,6 +64,15 @@ export function checkPackets(module) {
   function check(condition) {
     if (!condition) throw new Error('incorrect packet result');
   }
+  const text = new TextEncoder().encode('aλxλaλaλ');
+  const boundaries = [0, 1, 3, 4, 6, 7, 9, 10, 12];
+  for (const i of boundaries) for (const j of boundaries) {
+    for (let n = 0; n <= text.length - Math.max(i, j); n++) {
+      if (!boundaries.includes(i + n) || !boundaries.includes(j + n)) continue;
+      const same = text.slice(i, i + n).every((byte, k) => byte === text[j + k]);
+      check(e.same(BigInt(i), BigInt(j), BigInt(n)) === Number(same));
+    }
+  }
   function packet(bytes) {
     const data = e.blood_gc_alloc(bytes.length);
     bytes.forEach((value, i) => e.blood_gc_set(data, i, value));

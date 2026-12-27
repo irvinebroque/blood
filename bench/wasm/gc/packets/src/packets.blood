@@ -27,3 +27,9 @@ pub fn snapshot(input: [u8], mut output: [u8]) -> i32 {
     output[1] = 0
     text.byte(0).to_i32()
 }
+
+@export("same")
+pub fn same(i: u64, j: u64, count: u64) -> i32 {
+    let text = "aλxλaλaλ"
+    if text[i..i + count] == text[j..j + count] { 1 } else { 0 }
+}
