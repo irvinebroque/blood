@@ -81,20 +81,26 @@ priv fn copy_data(mut out: binfmt.ByteSink, id: u64, source: u64) {
     index(mut out, id)
 }
 
-priv fn concatenate(mut out: binfmt.ByteSink, id: u64, left: u64, right: u64, data: u64) {
+// Both concatenation and conversion from a borrowed byte slice produce
+// owned strings. Later writes to the source must leave the result intact.
+priv fn owned_string(mut out: binfmt.ByteSink, id: u64, left: u64, right: Option<u64>, data: u64) {
     part(mut out, id, left, 2)
-    part(mut out, id, right, 2)
-    out.push_u8(0x6a)
+    if right is .Some(next) {
+        part(mut out, id, next, 2)
+        out.push_u8(0x6a)
+    }
     gc(mut out, 7, id)
     set(mut out, data)
     get(mut out, data)
     cast_ref(mut out, id)
     constant(mut out, 0, false)
     copy_data(mut out, id, left)
-    get(mut out, data)
-    cast_ref(mut out, id)
-    part(mut out, id, left, 2)
-    copy_data(mut out, id, right)
+    if right is .Some(next) {
+        get(mut out, data)
+        cast_ref(mut out, id)
+        part(mut out, id, left, 2)
+        copy_data(mut out, id, next)
+    }
     get(mut out, data)
     cast_ref(mut out, id)
     constant(mut out, 0, false)
@@ -104,7 +110,7 @@ priv fn concatenate(mut out: binfmt.ByteSink, id: u64, left: u64, right: u64, da
     gc(mut out, 0, id + 1)
 }
 
-priv fn append_word(mut out: binfmt.ByteSink, id: u64, src: u64, elem: u64) {
+priv fn append_item(mut out: binfmt.ByteSink, id: u64, src: u64, elem: u64) {
     // Only the owner can grow. Its offset is always zero.
     part(mut out, id, src, 0)
     out.push_bytes([0xfb, 15])
@@ -156,41 +162,91 @@ priv fn sequence(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: co
             gc(mut out, 0, text + 1)
             dst
         }
-        .StrConcat { dst, lhs, rhs } => { concatenate(mut out, text, reg(f, lhs), reg(f, rhs), tmp); dst }
+        .StrConcat { dst, lhs, rhs } => { owned_string(mut out, text, reg(f, lhs), .Some(reg(f, rhs)), tmp); dst }
         .StrSlice { dst, src, start, end, .. } => { subrange(mut out, text, reg(f, src), reg(f, start), reg(f, end), true); dst }
         .StrLen { dst, src } => { get(mut out, reg(f, src)); length(mut out, text); dst }
         .StrByte { dst, src, index: pos, .. } => { read_at(mut out, text, reg(f, src), reg(f, pos), true); dst }
-        .BufNew { dst, .. } => {
+        .StrFromUtf8Unchecked { dst, src } => { owned_string(mut out, text, reg(f, src), .None, tmp); dst }
+        .BufNew { dst, elem_ty } => {
+            let id = if is_byte(m, elem_ty) { text } else { words }
             constant(mut out, 0, false)
-            gc(mut out, 7, words)
+            gc(mut out, 7, id)
             constant(mut out, 0, false)
             constant(mut out, 0, false)
-            gc(mut out, 0, words + 1)
+            gc(mut out, 0, id + 1)
+            dst
+        }
+        .BufFilled { dst, count, elem_ty, elem } => {
+            let id = if is_byte(m, elem_ty) { text } else { words }
+            check_size(mut out, reg(f, count))
+            get(mut out, reg(f, elem))
+            size32(mut out, reg(f, count))
+            gc(mut out, 6, id)
+            constant(mut out, 0, false)
+            size32(mut out, reg(f, count))
+            gc(mut out, 0, id + 1)
             dst
         }
         .BufPush { place, elem } => {
             load(mut out, m, p, f, place)?
             set(mut out, tmp)
-            append_word(mut out, words, tmp, reg(f, elem))
+            append_item(mut out, array_id(m, p, compiler.place_ty(f, place))?, tmp, reg(f, elem))
             return
         }
         .BufLen { dst, source: .Place { place } } | .SliceLen { dst, place } => {
             load(mut out, m, p, f, place)?
-            length(mut out, words)
+            length(mut out, array_id(m, p, compiler.place_ty(f, place))?)
             dst
         }
-        .BufSlice { dst, place, start, end, writable: false, .. } => {
+        .BufSlice { dst, place, start, end, .. } => {
             load(mut out, m, p, f, place)?
             set(mut out, tmp)
-            subrange(mut out, words, tmp, reg(f, start), reg(f, end), false)
+            subrange(mut out, array_id(m, p, compiler.place_ty(f, place))?, tmp, reg(f, start), reg(f, end), false)
             dst
         }
-        .SliceSub { dst, src, start, end, .. } => { subrange(mut out, words, reg(f, src), reg(f, start), reg(f, end), false); dst }
+        .SliceSub { dst, src, start, end, .. } => {
+            subrange(mut out, array_id(m, p, f.reg_types[src.to_u64()])?, reg(f, src), reg(f, start), reg(f, end), false)
+            dst
+        }
         .BufGet { dst, source: .Place { place }, index: pos, take: false, .. } => {
             load(mut out, m, p, f, place)?
             set(mut out, tmp)
-            read_at(mut out, words, tmp, reg(f, pos), false)
+            let id = array_id(m, p, compiler.place_ty(f, place))?
+            read_at(mut out, id, tmp, reg(f, pos), id == text)
             dst
+        }
+        .LoadLe { dst, is_u64, src, index: pos, .. } => {
+            load_le(mut out, text, reg(f, src), reg(f, pos), is_u64)
+            dst
+        }
+        .StoreLe { place, width, value, index: pos, .. } => {
+            load(mut out, m, p, f, place)?
+            set(mut out, tmp)
+            store_le(mut out, text, tmp, reg(f, pos), reg(f, value), width)
+            return
+        }
+        .BufSet { place, index: pos, elem, taken: false, .. } => {
+            load(mut out, m, p, f, place)?
+            set(mut out, tmp)
+            write_at(mut out, array_id(m, p, compiler.place_ty(f, place))?, tmp, reg(f, pos), reg(f, elem))
+            return
+        }
+        .BufGrowU8 { place, new_cap, .. } | .BufTruncate { place, len: new_cap } => {
+            load(mut out, m, p, f, place)?
+            set(mut out, tmp)
+            let id = array_id(m, p, compiler.place_ty(f, place))?
+            if op is .BufGrowU8 { used: live, .. } {
+                if id != text { fail compiler.BodyGap { reason: "reserve for non-byte buffer" } }
+                grow_bytes(mut out, id, tmp, reg(f, live), reg(f, new_cap))
+            } else { resize(mut out, id, tmp, reg(f, new_cap), false) }
+            return
+        }
+        .BufCopyBytes { place, at, src, from, count, .. } => {
+            load(mut out, m, p, f, place)?
+            set(mut out, tmp)
+            let source = if src is .Some(r) { reg(f, r) } else { tmp }
+            copy_span(mut out, array_id(m, p, compiler.place_ty(f, place))?, tmp, reg(f, at), source, reg(f, from), reg(f, count))
+            return
         }
         _ => fail compiler.BodyGap { reason: compiler.bir_op_name(op) }
     }

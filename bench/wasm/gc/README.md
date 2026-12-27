@@ -6,7 +6,7 @@ blood build mypackage --target wasmgc --emit cdylib -o app.wasm
 
 This build-only target uses the wasm32-unknown language profile. It links checked BIR and
 emits a standalone Wasm module directly, without Clang, wasm-ld, an allocator or linear
-memory. The module exports the selected integer functions. External services become
+memory. The module exports the selected library functions. External services become
 `env` imports with the declared names. As with wasm32, enable imports with
 `common: Link { ld_flags: ["--allow-undefined"] }`. A JavaScript host can wrap these
 imports in `WebAssembly.Suspending` and exports in `WebAssembly.promising` for JSPI.
@@ -17,14 +17,32 @@ subtraction, multiplication, division, remainder and signed negation. As in
 Blood, both signed division and remainder trap on the minimum value and -1.
 The backend can construct and grow owned vectors of 64-bit integers, read
 borrowed slices, concatenate UTF-8 strings, take views and read their bytes.
-Imports and exports use 32-bit or 64-bit integers. The usual ownership and type
+It also supports byte buffers, tuples and the byte lane operations used by
+the standard library for UTF-8 validation and copying. Byte lanes currently
+use scalar loops over GC arrays. Mutable record parameters return their
+updated value as an extra internal Wasm result. The usual ownership and type
 checks run before emission. Failure branches stay in the generated control flow.
 A Wasm trap carries no Blood diagnostic payload in this backend.
 
 Unsupported operations fail the build. These include arbitrary C bindings, linear
-resources, mutable parameters, arena allocation, allocation budgets, floating point,
+resources, mutable scalar parameters, arena allocation, allocation budgets, floating point,
 deep copies of mutable buffers and most standard library operations. No automatic
 fallback to the linear-memory backend occurs.
+
+## Host calls
+
+Imports and exports accept 32-bit and 64-bit integer signatures or the byte
+packet signature `(input: [u8], mut output: [u8]) -> i32`. The latter becomes
+`(eqref, eqref) -> i32`. The host passes two distinct opaque GC objects and
+interprets the result according to the Blood function's own contract.
+
+For packet modules, `blood_gc_alloc(n)` creates a zero-filled packet.
+`blood_gc_len(packet)` returns its byte count. Use
+`blood_gc_get(packet, index)` and `blood_gc_set(packet, index, value)` for
+individual bytes. Both trap outside the slice. Keep inputs read-only and
+use each service's output only until the call returns or resumes. The
+trusted host is responsible for those borrow rules. JavaScript references
+keep the objects alive across suspension. There is no explicit free.
 
 ## Build and test
 
@@ -61,3 +79,17 @@ zero, exact products near the signed and unsigned limits, out-of-range
 indices with high bits set, a mid-code-point slice, a recursive tree, a loop and
 a borrowed vector slice after growth. Run the driver tests separately with
 `blood test compiler/drive/build/wasmgc_tests.blood` from the repository root.
+
+The [packet fixture](packets/src/packets.blood) exercises derived `bind.Pack`
+codecs, invalid packets, output bounds and a string copied from a mutable
+slice. From the same directory with the same compiler and work directory, run
+
+```sh
+cp -R packets "$work/"
+(cd "$work/packets" && "$compiler" build packets --target wasmgc --emit cdylib -o "$work/packets.wasm")
+node --input-type=module -e '
+    import { readFileSync } from "node:fs"
+    import { checkPackets } from "./check.mjs"
+    checkPackets(new WebAssembly.Module(readFileSync(process.argv[1])))
+' "$work/packets.wasm"
+```

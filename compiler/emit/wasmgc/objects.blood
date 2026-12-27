@@ -8,7 +8,7 @@ priv fn nominal(m: compiler.BirModule, ty: u32) -> u32 fails { compiler.BodyGap 
 }
 
 priv fn shape_index(p: Plan, def: u32) -> u64 fails { compiler.BodyGap } {
-    p.shapes.index_of_opt(def) ?? fail compiler.BodyGap { reason: "missing heap type $def" }
+    p.shapes.index_of_opt(.Named(def)) ?? fail compiler.BodyGap { reason: "missing heap type $def" }
 }
 
 priv fn variant_offset(p: Plan, def: u32, variant: u32) -> u64 fails { compiler.BodyGap } {
@@ -33,7 +33,7 @@ priv fn load(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compil
     for part in place.projections {
         ty = match part {
             .Field { field_idx, field_ty } => {
-                project(mut out, p, nominal(m, ty)?, field_idx)?
+                field(mut out, record_index(m, p, ty)?, field_idx)
                 field_ty
             }
             .Variant { variant_idx, field_idx, field_ty } => {
@@ -43,7 +43,7 @@ priv fn load(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compil
             }
             .Index { index: pos, elem_ty, .. } => {
                 set(mut out, scratch(f))
-                read_at(mut out, p.shapes.len(), scratch(f), reg(f, pos), false)
+                read_at(mut out, array_id(m, p, ty)?, scratch(f), reg(f, pos), is_byte(m, elem_ty))
                 elem_ty
             }
             .Deref { elem_ty, mutable: false } => elem_ty
@@ -67,4 +67,58 @@ priv fn make_enum(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: c
         }
     }
     gc(mut out, 0, id)
+}
+
+priv fn tuple_index(p: Plan, ty: u32) -> u64 fails { compiler.BodyGap } {
+    p.shapes.index_of_opt(.Tuple(ty)) ?? fail compiler.BodyGap { reason: "missing tuple" }
+}
+
+priv fn record_index(m: compiler.BirModule, p: Plan, ty: u32) -> u64 fails { compiler.BodyGap } {
+    if m.types[base_type(m, ty)] is .Tuple { return tuple_index(p, base_type(m, ty).to_u32())? }
+    shape_index(p, nominal(m, ty)?)?
+}
+
+// Keep records immutable even when an inout parameter is updated. Pass the
+// replacement back as an extra Wasm result on every exit, including failures.
+priv fn writebacks(m: compiler.BirModule, f: compiler.BirFunction) -> Vec<u32> {
+    [a.slot for a in f.params if a.convention is .Inout && m.types[a.ty.to_u64()] is .Struct]
+}
+
+priv fn writeback_slots(m: compiler.BirModule, f: compiler.BirFunction, args: Vec<compiler.BirCallArg>) -> Vec<u32> fails { compiler.BodyGap } {
+    let slots: Vec<u32> = []
+    for arg in args {
+        match arg {
+            .ByPlace { place, convention: .Inout } if m.types[compiler.place_ty(f, place).to_u64()] is .Struct => {
+                if !place.projections.is_empty() { fail compiler.BodyGap { reason: "projected mutable record" } }
+                slots.push(place.root)
+            }
+            .ByValue { reg: r, convention: .Inout } if m.types[f.reg_types[r.to_u64()].to_u64()] is .Struct => fail compiler.BodyGap { reason: "mutable record without a slot" }
+            _ => ()
+        }
+    }
+    slots
+}
+
+priv fn store(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, place: compiler.BirPlace, src: u32) fails { compiler.BodyGap } {
+    let local = slot_id(f, place.root)
+    let ty = f.slots[place.root.to_u64()].ty
+    if place.projections.is_empty() {
+        for a in f.params {
+            if a.slot == place.root && a.convention is .Inout && !(m.types[ty.to_u64()] is .Struct) {
+                fail compiler.BodyGap { reason: "reassigning a mutable sequence" }
+            }
+        }
+        get(mut out, reg(f, src))
+    } else if place.projections.len() == 1 && place.projections[0] is .Field { field_idx, .. } {
+        let id = record_index(m, p, ty)?
+        for i in 0..p.shapes.values_view()[id].fields.len() {
+            if i == field_idx { get(mut out, reg(f, src)) }
+            else { get(mut out, local); field(mut out, id, i) }
+        }
+        gc(mut out, 0, id)
+    } else if place.projections.len() == 1 && place.projections[0] is .Index { index: pos, .. } {
+        write_at(mut out, array_id(m, p, ty)?, local, reg(f, pos), reg(f, src))
+        return
+    } else { fail compiler.BodyGap { reason: "nested store" } }
+    set(mut out, local)
 }

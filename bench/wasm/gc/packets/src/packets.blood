@@ -1,0 +1,29 @@
+namespace packets
+
+@derive(bind.Pack)
+pub struct Message { id: i64, text: str }
+
+@export("roundtrip")
+pub fn roundtrip(input: [u8], mut output: [u8]) -> i32 {
+    let message: Message = try {
+        let reader = bind.reader_with_limit(input, 65536)?
+        let value: Message = bind.Pack.unpack(input, mut reader)?
+        bind.finished(input, reader)?
+        value
+    } catch {
+        Malformed { .. } | bind.TooLarge { .. } => return -1
+    }
+    let bytes = std.buf.new<u8>()
+    message.pack(mut bytes)
+    if bytes.len() > output.len() { return -2 }
+    std.slice.copy_bytes(mut output, bytes.view_of()).to_i32()
+}
+
+@export("snapshot")
+pub fn snapshot(input: [u8], mut output: [u8]) -> i32 {
+    if input.len() < 2 || output.len() < input.len() { return -1 }
+    let n = std.slice.copy_bytes(mut output, input)
+    let text = std.bytes.to_str(output[1..n]) catch { Malformed { .. } => return -1 }
+    output[1] = 0
+    text.byte(0).to_i32()
+}

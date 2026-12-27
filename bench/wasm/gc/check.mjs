@@ -55,3 +55,51 @@ export function checkValues(module) {
     }
   }
 }
+
+// An independent zigzag and length encoder supplies the input bytes. The
+// decoder and encoder within the guest are both derived from bind.Pack.
+export function checkPackets(module) {
+  const e = new WebAssembly.Instance(module).exports;
+  if (e.memory || e.blood_alloc || e.blood_free) throw new Error('unexpected linear runtime');
+  function check(condition) {
+    if (!condition) throw new Error('incorrect packet result');
+  }
+  function packet(bytes) {
+    const data = e.blood_gc_alloc(bytes.length);
+    bytes.forEach((value, i) => e.blood_gc_set(data, i, value));
+    return data;
+  }
+  function varint(value) {
+    const bytes = [];
+    while (value > 127n) {
+      bytes.push(Number(value & 127n) | 128);
+      value >>= 7n;
+    }
+    return [...bytes, Number(value)];
+  }
+  for (const id of [-(1n << 63n), -1n, 0n, 63n, 64n, (1n << 63n) - 1n]) {
+    for (const count of [0, 1, 15, 16, 31, 32, 33, 64, 127, 128, 1024]) {
+      const text = new TextEncoder().encode('a'.repeat(count) + '雪📦');
+      const bytes = [...varint((id << 1n) ^ (id >> 63n)), ...varint(BigInt(text.length)), ...text];
+      const out = e.blood_gc_alloc(bytes.length);
+      const input = packet(bytes);
+      check(e.roundtrip(input, out) === bytes.length);
+      check(bytes.every((value, i) => e.blood_gc_get(out, i) === value));
+      check(e.roundtrip(input, e.blood_gc_alloc(bytes.length - 1)) === -2);
+    }
+  }
+  for (const bytes of [[], [128], [1, 2, 65], [0, 1, 255], [0, 0, 1]]) {
+    check(e.roundtrip(packet(bytes), e.blood_gc_alloc(16)) === -1);
+  }
+  const out = e.blood_gc_alloc(2);
+  check(e.snapshot(packet([0, 65]), out) === 65);
+  check(e.blood_gc_get(out, 1) === 0);
+  for (const index of [-1, 2]) {
+    try {
+      e.blood_gc_get(out, index);
+      throw new Error('out-of-range packet read');
+    } catch (error) {
+      if (!(error instanceof WebAssembly.RuntimeError)) throw error;
+    }
+  }
+}
