@@ -39,7 +39,11 @@ interprets the result according to the Blood function's own contract.
 For packet modules, `blood_gc_alloc(n)` creates a zero-filled packet.
 `blood_gc_len(packet)` returns its byte count. Use
 `blood_gc_get(packet, index)` and `blood_gc_set(packet, index, value)` for
-individual bytes. Both trap outside the slice. Keep inputs read-only and
+individual bytes. For four bytes at a time, use
+`blood_gc_load_u32(packet, offset)` and `blood_gc_store_u32(packet, offset, value)`.
+Offsets count bytes and may be unaligned. Both functions use little-endian
+order and transfer the bits of a Wasm i32. All accesses check the full span
+against the logical slice length before reading or writing. Keep inputs read-only and
 use each service's output only until the call returns or resumes. The
 trusted host is responsible for those borrow rules. JavaScript references
 keep the objects alive across suspension. There is no explicit free.
