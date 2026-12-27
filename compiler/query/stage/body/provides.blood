@@ -184,10 +184,9 @@ priv fn body_has_targeted_foreign(env: blood.Sigs) -> bool {
 
 /// Active `@target` OS bitmask for `env` (`255` = all OSes, failing closed when no target triple
 /// is pinned). Only observes `host_triple_key()` when `env` contains a `@target`-restricted foreign
-/// op or the subject is an `@export` (Wasm resumable exports permit cooperative interruption),
-/// keeping non-export target-agnostic `Access` memos free of target-input reads.
-priv fn body_target_os_mask<R: blood_core.Reads>(mut ctx: R, env: blood.Sigs, is_export: bool) -> u8 fails { blood_core.ReadFault } {
-    if !is_export && !body_has_targeted_foreign(env) { return 255u8 }
+/// op, keeping target-agnostic `Access` memos free of target-input reads.
+priv fn body_target_os_mask<R: blood_core.Reads>(mut ctx: R, env: blood.Sigs) -> u8 fails { blood_core.ReadFault } {
+    if !body_has_targeted_foreign(env) { return 255u8 }
     pinned_target_os_mask(mut ctx)?
 }
 

@@ -74,6 +74,24 @@ priv fn v_needs_may_suspend(sigs: blood.Sigs, base_row: u32, needs: Vec<blood.Sl
     false
 }
 
+/// Whether concrete evidence row `ev_id` (or any nested `inner` row) names a `Layer` whose
+/// `needs` includes a `@suspend` service operation.
+priv fn v_evidence_may_suspend(sigs: blood.Sigs, ev_table: Vec<blood.Evidence>, ev_id: blood.EvidenceId, depth: u32) -> bool {
+    if depth > 64 { return false }
+    let ei = blood.Ordinal.index(ev_id)
+    if ei >= ev_table.len() { return false }
+    let blood.Evidence.Impl { slot, inner, .. } = ev_table[ei] else { return false }
+    if blood.row_from(sigs, std.u32.MAX, slot) is Option.Some(r) && r.to_u64() < sigs.sig_count() {
+        if sigs.sig_view(r.to_u64()).node is blood.SigNode.Layer { needs, .. } {
+            if v_needs_may_suspend(sigs, r, needs) { return true }
+        }
+    }
+    for child in inner {
+        if v_evidence_may_suspend(sigs, ev_table, child, depth + 1) { return true }
+    }
+    false
+}
+
 /// Whether call `(callee, evidence)` inside the current body should attach a canonical
 /// `Term.Fallible.interrupt` edge so cooperative cancellation runs `defer`/`errdefer` and
 /// linear teardown. Skips defer templates, inline block literals (`b.nested`), and `@inline`
@@ -122,14 +140,7 @@ priv fn v_callee_may_suspend(env: Env, s: State, callee: blood.Callee, evidence:
     }
     if direct { return true }
     for ev_id in evidence {
-        let ei = blood.Ordinal.index(ev_id)
-        if ei < s.b.g.evidence.len() && s.b.g.evidence[ei] is blood.Evidence.Impl { slot, .. } {
-            if blood.row_from(env.sigs, std.u32.MAX, slot) is Option.Some(r) && r.to_u64() < env.sigs.sig_count() {
-                if env.sigs.sig_view(r.to_u64()).node is blood.SigNode.Layer { needs, .. } {
-                    if v_needs_may_suspend(env.sigs, r, needs) { return true }
-                }
-            }
-        }
+        if v_evidence_may_suspend(env.sigs, s.b.g.evidence, ev_id, 0) { return true }
     }
     false
 }

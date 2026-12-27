@@ -3878,3 +3878,24 @@ test "sg_exit_site: Term.Interrupt exit names its terminator span, not the entry
     blood.Column.append(mut g.blocks, blood.cfg.Block { ops: [], term: blood.cfg.Term.Interrupt, loop_head: Option<u32>.None, term_span: Option<u32>.Some(77u32) })
     assert sg_exit_site(g) is blood.Site.Expr { id: 77u32 }
 }
+
+test "@export allows suspend-only interruption and still rejects mixed non-suspend interruption" {
+    let g_susp = sct_mi_member_cfg(false, Option.Some { value: "exp_susp" })
+    let susp_callee = sct_mi_sig(true, [], false)
+    susp_callee.suspend_interrupt = true
+    susp_callee.hash = sig_hash(susp_callee)
+    let base_susp: Vec<Option<blood.FactsSig>> = [Option.None, Option.None, Option.Some { value: susp_callee.clone() }, Option.None]
+    let ok_susp = solve_scc_sigs([sct_mi_input(g_susp, sct_mi_env(), base_susp)])?
+    assert ok_susp[0].facts.sig.may_interrupt && ok_susp[0].facts.sig.suspend_interrupt && !ok_susp[0].facts.sig.deterministic
+    // Mixing a suspend-only callee with a direct Term.Interrupt clears suspend_interrupt and rejects @export.
+    let g_mixed = sct_mi_member_cfg(true, Option.Some { value: "exp_mixed" })
+    let base_mixed: Vec<Option<blood.FactsSig>> = [Option.None, Option.None, Option.Some { value: susp_callee }, Option.None]
+    assert try {
+        let _ = solve_scc_sigs([sct_mi_input(g_mixed, sct_mi_env(), base_mixed)])?
+        false
+    } catch {
+        SccRejected { diags, .. } => diags.any(|d| d.code is blood.Code.ExternSignature)
+        SccGap { .. } => false
+        blood.Unsupported { .. } => false
+    }
+}

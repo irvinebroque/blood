@@ -493,7 +493,7 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
                 let value_loans = body_demand_value_call_loans(mut ctx, id, header_env, own_row, derived_primaries, [], [], mut package_cache, mut waiting)?
                 let target_os_mask: u8 = 255u8
                 if value_loans.owners.len() != 0 {
-                    try { target_os_mask = body_target_os_mask(mut ctx, header_env, false)? } catch {
+                    try { target_os_mask = body_target_os_mask(mut ctx, header_env)? } catch {
                         fault => record_need(mut ctx, mut waiting, fault)?
                     }
                 }
@@ -798,8 +798,7 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
     let package_cache = Map.new<str, PackageGrant>()
     let value_loans = body_demand_value_call_loans(mut ctx, id, env, own_row, derived_primaries, called.view_of(), slot_lineages.view_of(), mut package_cache, mut waiting)?
     let target_os_mask: u8 = 255u8
-    let is_export: bool = cfg.header.export_name is Option.Some
-    try { target_os_mask = body_target_os_mask(mut ctx, env, is_export)? } catch {
+    try { target_os_mask = body_target_os_mask(mut ctx, env)? } catch {
         fault => record_need(mut ctx, mut waiting, fault)?
     }
     if waiting is .Some(fault) { fail fault }
@@ -834,6 +833,7 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
         let raw_host_reach: u32 = 0u32
         let op_host_reach: Vec<u32> = []
         let may_interrupt = false
+        let suspend_interrupt = false
         let op_may_interrupt: Vec<bool> = []
         // `body_verify_impl_ops` takes `env` by move, so this path alone keeps its own copy of the row.
         let own_sig = partial_own_sig ?? env.sig_view(own_ix).to_owned()
@@ -857,12 +857,18 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
         if step_cfg is .Some(sc) {
             try {
                 raw_host_reach = raw_host_reach | blood.own.cfg_host_reach(sc, env, callees, target_os_mask)?
-                may_interrupt = may_interrupt || blood.own.cfg_may_interrupt(sc, env, callees)?
+                let sc_irq = blood.own.cfg_irq_mask(sc, env, callees)?
+                if sc_irq != 0u8 {
+                    let cur_irq: u8 = if !may_interrupt { 0u8 } else if suspend_interrupt { 1u8 } else { 2u8 }
+                    let next_irq = cur_irq | sc_irq
+                    may_interrupt = next_irq != 0u8
+                    suspend_interrupt = next_irq == 1u8
+                }
             } catch {
                 gap => return body_refuse(mut ctx, id, ConductFault.Unsupported { stage: .Access, gap })?
             }
         }
-        match body_verify_impl_ops(own_sig, mut ops, move env, move callees, self_row, mut unshared, mut bounds, mut deterministic, mut raw_host_reach, mut op_host_reach, mut may_interrupt, mut op_may_interrupt, target_os_mask) {
+        match body_verify_impl_ops_with(own_sig, mut ops, move env, move callees, self_row, mut unshared, mut bounds, mut deterministic, mut raw_host_reach, mut op_host_reach, mut may_interrupt, mut suspend_interrupt, mut op_may_interrupt, target_os_mask) {
             .Some(fault) => return body_refuse(mut ctx, id, fault)?
             .None => ()
         }
@@ -877,7 +883,7 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
                 return body_refuse(mut ctx, id, fault)?
             }
         }
-        let facts = body_layer_facts(body_kind, unshared, bounds, deterministic, host_reach, move op_host_reach, may_interrupt, move op_may_interrupt)
+        let facts = body_layer_facts(body_kind, unshared, bounds, deterministic, host_reach, move op_host_reach, may_interrupt, move op_may_interrupt, suspend_interrupt)
         if !check_caps { return body_publish_summary(move facts, move embedded) }
         let packed_ops: Vec<Vec<u8>> = [blood_core.packed(op) for op in ops]
         return body_publish(lin, def_hash, .ImplOps { ops: packed_ops, slot_lineages, written_ops: impl_written_ops }, move facts, move embedded)

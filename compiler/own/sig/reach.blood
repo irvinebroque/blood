@@ -116,106 +116,247 @@ priv fn sg_evidence_host_reach(ev_table: Vec<blood.Evidence>, env: blood.Sigs, s
     found
 }
 
-priv fn sg_call_evidence_may_interrupt(ev_table: Vec<blood.Evidence>, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>, n: u32, evidence: Vec<blood.EvidenceId>, recv_op: Option<u32>) -> bool fails { blood.Unsupported } {
+priv const SG_IRQ_NONE: u8 = 0u8
+priv const SG_IRQ_SUSPEND: u8 = 1u8
+priv const SG_IRQ_NON_SUSPEND: u8 = 2u8
+
+priv fn sg_sig_irq_mask(s: blood.FactsSig) -> u8 {
+    if !s.may_interrupt { SG_IRQ_NONE } else if s.suspend_interrupt { SG_IRQ_SUSPEND } else { SG_IRQ_NON_SUSPEND }
+}
+
+priv fn sg_slot_irq_mask(slot_sigs: Vec<Option<blood.FactsSig>>, slot: u16) -> u8 {
+    let si = slot.to_u64()
+    if si < slot_sigs.len() && slot_sigs[si] is Option.Some { value: cs } { sg_sig_irq_mask(cs) } else { SG_IRQ_NONE }
+}
+
+priv fn sg_service_row_may_suspend(env: blood.Sigs, row: u64) -> bool {
+    if row >= env.sig_count() { return false }
+    if env.sig_view(row).node is blood.SigNode.Service { ops, .. } {
+        return ops.any(|op| op.may_suspend)
+    }
+    false
+}
+
+priv fn sg_needs_may_suspend(env: blood.Sigs, base_row: u32, needs: Vec<blood.SlotPath>) -> bool {
+    for np in needs {
+        if blood.row_from(env, base_row, np) is Option.Some { value: r } && sg_service_row_may_suspend(env, r.to_u64()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sg_evidence_is_suspend_capable(ev_table: Vec<blood.Evidence>, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>, ev: blood.EvidenceId, depth: u32) -> bool {
+    let i = blood.Ordinal.index(ev)
+    if depth > 64 || i >= ev_table.len() { return false }
+    let blood.Evidence.Impl { slot, inner, .. } = ev_table[i] else { return false }
+    if blood.row_from(env, std.u32.MAX, slot) is Option.Some { value: r } && r.to_u64() < env.sig_count() {
+        if env.sig_view(r.to_u64()).node is blood.SigNode.Layer { needs, .. } && sg_needs_may_suspend(env, r, needs) {
+            return true
+        }
+    }
+    if impl_evidence_slot(env, slot) is Option.Some { value: si } && si < slot_sigs.len() && slot_sigs[si] is Option.Some { value: cs } {
+        if cs.suspend_interrupt { return true }
+    }
+    for child in inner {
+        if sg_evidence_is_suspend_capable(ev_table, env, slot_sigs, child, depth + 1) { return true }
+    }
+    false
+}
+
+priv fn sg_call_is_suspend_capable(g: blood.cfg.Cfg, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>, callee: blood.Callee, evidence: Vec<blood.EvidenceId>) -> bool {
+    let direct: bool = match callee {
+        blood.Callee.Op { slot, op } => {
+            let su = slot.to_u64()
+            if su < env.slot.len() {
+                let r = env.slot[su].to_u64()
+                if r < env.sig_count() && env.sig_view(r).node is blood.SigNode.Service { ops, .. } {
+                    op.to_u64() < ops.len() && ops[op.to_u64()].may_suspend
+                } else { false }
+            } else { false }
+        }
+        blood.Callee.Slot { slot } => {
+            let su = slot.to_u64()
+            let via_sig = if su < env.slot.len() {
+                let r = env.slot[su]
+                r.to_u64() < env.sig_count() && match env.sig_view(r.to_u64()).node {
+                    blood.SigNode.Fn { needs, .. } => sg_needs_may_suspend(env, r, needs)
+                    _ => false
+                }
+            } else { false }
+            via_sig || (su < slot_sigs.len() && slot_sigs[su] is Option.Some { value: cs } && cs.suspend_interrupt)
+        }
+        blood.Callee.SelfRef | blood.Callee.Member { .. } => sg_needs_may_suspend(env, std.u32.MAX, g.header.needs)
+        blood.Callee.Local { .. } => false
+    }
+    if direct { return true }
+    for ev in evidence {
+        if sg_evidence_is_suspend_capable(g.evidence, env, slot_sigs, ev, 0) { return true }
+    }
+    false
+}
+
+/// Classifies `Term.Interrupt` blocks reachable in `g` as `SG_IRQ_NONE`, `SG_IRQ_SUSPEND` (all
+/// reachable `Term.Interrupt` exits sit strictly behind `Term.Fallible.interrupt` edges of
+/// `@suspend`-capable calls), or `SG_IRQ_NON_SUSPEND` (bare/non-`@suspend` `Term.Interrupt`).
+priv fn sg_cfg_term_irq_mask(g: blood.cfg.Cfg, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>, reached: [bool], use_reached: bool) -> u8 {
+    let nb = g.blocks.rows.len()
+    let has_irq = for bi: u64 in 0..nb {
+        if use_reached && bi < reached.len() && !reached[bi] { continue }
+        if g.blocks.rows[bi].term is blood.cfg.Term.Interrupt { break true }
+    } else { false }
+    if !has_irq { return SG_IRQ_NONE }
+    let entry = blood.Ordinal.index(g.entry)
+    if entry >= nb { return SG_IRQ_NON_SUSPEND }
+    let non_irq = Vec.filled(nb, false)
+    let stack: Vec<u64> = [entry]
+    non_irq[entry] = true
+    while stack.len() > 0 {
+        let bi = stack.pop() ?? break
+        let blk = g.blocks.rows[bi]
+        if blk.term is blood.cfg.Term.Interrupt { return SG_IRQ_NON_SUSPEND }
+        match blk.term {
+            blood.cfg.Term.Fallible { ok, failures, .. } => {
+                let oi = blood.Ordinal.index(ok)
+                if oi < nb && !non_irq[oi] { non_irq[oi] = true; stack.push(oi) }
+                for c in failures {
+                    let ci = blood.Ordinal.index(c.to)
+                    if ci < nb && !non_irq[ci] { non_irq[ci] = true; stack.push(ci) }
+                }
+            }
+            _ => {
+                for dst in blood.cfg.term_targets(blk.term) {
+                    let di = blood.Ordinal.index(dst)
+                    if di < nb && !non_irq[di] { non_irq[di] = true; stack.push(di) }
+                }
+            }
+        }
+    }
+    let saw_suspend_edge = false
+    for bi: u64 in 0..nb {
+        if !non_irq[bi] { continue }
+        let blk = g.blocks.rows[bi]
+        if blk.term is blood.cfg.Term.Fallible { interrupt: Option.Some { .. }, .. } {
+            if blk.ops.len() == 0 { return SG_IRQ_NON_SUSPEND }
+            let last_op = g.op(blk.ops[blk.ops.len() - 1])
+            if last_op is blood.cfg.Op.Call { callee, evidence, .. } && sg_call_is_suspend_capable(g, env, slot_sigs, callee, evidence) {
+                saw_suspend_edge = true
+            } else {
+                return SG_IRQ_NON_SUSPEND
+            }
+        }
+    }
+    if saw_suspend_edge { SG_IRQ_SUSPEND } else { SG_IRQ_NON_SUSPEND }
+}
+
+priv fn sg_call_evidence_irq_mask(ev_table: Vec<blood.Evidence>, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>, n: u32, evidence: Vec<blood.EvidenceId>, recv_op: Option<u32>) -> u8 fails { blood.Unsupported } {
+    let mask = SG_IRQ_NONE
     for ei in 0..evidence.len() {
         let op_opt = if ei == 0 { recv_op } else { Option<u32>.None }
-        if sg_evidence_may_interrupt(ev_table, env, slot_sigs, n, evidence[ei], 0, op_opt)? { return true }
+        mask = mask | sg_evidence_irq_mask(ev_table, env, slot_sigs, n, evidence[ei], 0, op_opt)?
     }
-    false
+    mask
 }
 
-/// Whether the evidence of `g`'s spliced `@inline` calls may exit via cooperative interruption.
-priv fn sg_spliced_may_interrupt(g: blood.cfg.Cfg, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>, n: u32) -> bool fails { blood.Unsupported } {
+/// Interrupt mask of the evidence of `g`'s spliced `@inline` calls (`SG_IRQ_*`).
+priv fn sg_spliced_irq_mask(g: blood.cfg.Cfg, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>, n: u32) -> u8 fails { blood.Unsupported } {
+    let mask = SG_IRQ_NONE
     for sc in g.spliced_calls {
-        if sg_call_evidence_may_interrupt(g.evidence, env, slot_sigs, n, sc.evidence, sg_call_recv_op(env, sc.callee))? { return true }
+        mask = mask | sg_call_evidence_irq_mask(g.evidence, env, slot_sigs, n, sc.evidence, sg_call_recv_op(env, sc.callee))?
     }
-    false
+    mask
 }
 
-/// Whether concrete evidence row `ev` (or any nested `inner` row) may exit via cooperative
-/// interruption. `Evidence.Bound` contributes false. When `op_opt` names a direct trait method
-/// call's receiver, only that method's `op_may_interrupt` entry is charged; generic bounds and
-/// nested evidence union the whole impl.
-priv fn sg_evidence_may_interrupt(ev_table: Vec<blood.Evidence>, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>, n: u32, ev: blood.EvidenceId, depth: u32, op_opt: Option<u32>) -> bool fails { blood.Unsupported } {
+/// Interrupt mask of concrete evidence row `ev` (and any nested `inner` rows). `Evidence.Bound`
+/// contributes `SG_IRQ_NONE`. When `op_opt` names a direct trait method call's receiver, only that
+/// method's `op_may_interrupt` entry is charged; generic bounds and nested evidence union the impl.
+priv fn sg_evidence_irq_mask(ev_table: Vec<blood.Evidence>, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>, n: u32, ev: blood.EvidenceId, depth: u32, op_opt: Option<u32>) -> u8 fails { blood.Unsupported } {
     let i = evidence_impl_idx(ev_table.len(), n, ev, depth)?
-    let blood.Evidence.Impl { slot, inner, .. } = ev_table[i] else { return false }
+    let blood.Evidence.Impl { slot, inner, .. } = ev_table[i] else { return SG_IRQ_NONE }
     let selected_op: Option<(u32, u64)> = Option.None
     if op_opt is Option.Some && blood.row_from(env, std.u32.MAX, slot) is Option.Some { value: row } && row.to_u64() < env.sig_count() && env.sig_view(row.to_u64()).node is blood.SigNode.Impl { target, .. } {
         selected_op = select_impl_op(env, row, target, op_opt)
     }
+    let mask = SG_IRQ_NONE
     if impl_evidence_slot(env, slot) is Option.Some { value: si } && si < slot_sigs.len() && slot_sigs[si] is Option.Some { value: cs } {
         let hit: bool = match selected_op {
             Option.Some((op, decl_len)) if op.to_u64() < decl_len && cs.op_may_interrupt.len() == decl_len => cs.op_may_interrupt[op.to_u64()]
             _ => cs.may_interrupt
         }
-        if hit { return true }
+        if hit { mask = mask | (if cs.suspend_interrupt { SG_IRQ_SUSPEND } else { SG_IRQ_NON_SUSPEND }) }
     }
     for child in inner {
-        if sg_evidence_may_interrupt(ev_table, env, slot_sigs, n, child, depth + 1, Option<u32>.None)? { return true }
+        mask = mask | sg_evidence_irq_mask(ev_table, env, slot_sigs, n, child, depth + 1, Option<u32>.None)?
     }
-    false
+    mask
 }
 
-/// Whether `body`'s ops, spliced calls, or closures may exit via cooperative interruption.
-/// Scans every closure block and op without RPO filtering (matching `sg_ops_host_reach`, a
-/// sound over-approximation).
-priv fn sg_ops_may_interrupt(root: blood.cfg.Cfg, body: blood.cfg.Cfg, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>, self_sig: Option<blood.FactsSig>, group_sigs: Vec<Option<blood.FactsSig>>, mut seen: Vec<u8>, mut memo: Vec<bool>, n: u32) -> bool fails { blood.Unsupported } {
-    for blk in body.blocks.rows {
-        if blk.term is blood.cfg.Term.Interrupt { return true }
-    }
+priv fn sg_evidence_may_interrupt(ev_table: Vec<blood.Evidence>, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>, n: u32, ev: blood.EvidenceId, depth: u32, op_opt: Option<u32>) -> bool fails { blood.Unsupported } {
+    sg_evidence_irq_mask(ev_table, env, slot_sigs, n, ev, depth, op_opt)? != SG_IRQ_NONE
+}
+
+/// Interrupt mask of `body`'s ops, spliced calls, or closures (`SG_IRQ_*`). Scans every closure
+/// block and op without RPO filtering (matching `sg_ops_host_reach`, a sound over-approximation).
+priv fn sg_ops_irq_mask(root: blood.cfg.Cfg, body: blood.cfg.Cfg, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>, self_sig: Option<blood.FactsSig>, group_sigs: Vec<Option<blood.FactsSig>>, mut seen: Vec<u8>, mut memo: Vec<u8>, n: u32) -> u8 fails { blood.Unsupported } {
+    let empty_reached: Vec<bool> = []
+    let mask = sg_cfg_term_irq_mask(body, env, slot_sigs, empty_reached.view_of(), false)
     for op in body.ops.rows {
         match op {
             blood.cfg.Op.Call { callee, evidence, .. } => {
-                let direct: bool = match callee {
-                    blood.Callee.Slot { slot } => sg_slot_may_interrupt(slot_sigs, slot)
-                    blood.Callee.SelfRef => self_sig is Option.Some { value: cs } && cs.may_interrupt
-                    blood.Callee.Member { index } => index.to_u64() < group_sigs.len() && group_sigs[index.to_u64()] is Option.Some { value: cs } && cs.may_interrupt
-                    _ => false
+                let direct: u8 = match callee {
+                    blood.Callee.Slot { slot } => sg_slot_irq_mask(slot_sigs, slot)
+                    blood.Callee.SelfRef => if self_sig is Option.Some { value: cs } { sg_sig_irq_mask(cs) } else { SG_IRQ_NONE }
+                    blood.Callee.Member { index } => if index.to_u64() < group_sigs.len() && group_sigs[index.to_u64()] is Option.Some { value: cs } { sg_sig_irq_mask(cs) } else { SG_IRQ_NONE }
+                    _ => SG_IRQ_NONE
                 }
-                if direct { return true }
-                if sg_call_evidence_may_interrupt(body.evidence, env, slot_sigs, n, evidence, sg_call_recv_op(env, callee))? { return true }
+                mask = mask | direct
+                mask = mask | sg_call_evidence_irq_mask(body.evidence, env, slot_sigs, n, evidence, sg_call_recv_op(env, callee))?
             }
             blood.cfg.Op.Closure { closure, .. } => {
-                if sg_closure_may_interrupt_in(root, env, slot_sigs, self_sig, group_sigs, closure, mut seen, mut memo, n)? { return true }
+                mask = mask | sg_closure_irq_mask_in(root, env, slot_sigs, self_sig, group_sigs, closure, mut seen, mut memo, n)?
             }
             _ => ()
         }
     }
-    sg_spliced_may_interrupt(body, env, slot_sigs, n)?
+    mask | sg_spliced_irq_mask(body, env, slot_sigs, n)?
 }
 
-priv fn sg_closure_may_interrupt_in(root: blood.cfg.Cfg, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>, self_sig: Option<blood.FactsSig>, group_sigs: Vec<Option<blood.FactsSig>>, ci: blood.ClosureId, mut seen: Vec<u8>, mut memo: Vec<bool>, n: u32) -> bool fails { blood.Unsupported } {
+priv fn sg_closure_irq_mask_in(root: blood.cfg.Cfg, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>, self_sig: Option<blood.FactsSig>, group_sigs: Vec<Option<blood.FactsSig>>, ci: blood.ClosureId, mut seen: Vec<u8>, mut memo: Vec<u8>, n: u32) -> u8 fails { blood.Unsupported } {
     let i = blood.Ordinal.index(ci)
     if i >= root.closures.rows.len() || i >= seen.len() || i >= memo.len() || seen[i] == 1u8 { fail sg_malformed(n) }
     if seen[i] == 2u8 { return memo[i] }
     seen[i] = 1u8
-    let found = sg_ops_may_interrupt(root, root.closures.rows[i].body, env, slot_sigs, self_sig, group_sigs, mut seen, mut memo, n)?
+    let found = sg_ops_irq_mask(root, root.closures.rows[i].body, env, slot_sigs, self_sig, group_sigs, mut seen, mut memo, n)?
     memo[i] = found
     seen[i] = 2u8
     found
 }
 
-/// Whether closure `ci` (or a nested closure it builds) may exit via cooperative interruption.
-priv fn sg_closure_may_interrupt(root: blood.cfg.Cfg, env: blood.Sigs, oracle: CalleeOracle, ci: blood.ClosureId, mut seen: Vec<u8>, mut memo: Vec<bool>, n: u32) -> bool fails { blood.Unsupported } {
-    sg_closure_may_interrupt_in(root, env, oracle.slot_sigs, oracle.self_sig, oracle.group_sigs, ci, mut seen, mut memo, n)?
+/// Interrupt mask of closure `ci` (or a nested closure it builds).
+priv fn sg_closure_irq_mask(root: blood.cfg.Cfg, env: blood.Sigs, oracle: CalleeOracle, ci: blood.ClosureId, mut seen: Vec<u8>, mut memo: Vec<u8>, n: u32) -> u8 fails { blood.Unsupported } {
+    sg_closure_irq_mask_in(root, env, oracle.slot_sigs, oracle.self_sig, oracle.group_sigs, ci, mut seen, mut memo, n)?
 }
 
-/// Whether the ops, spliced calls, or closures of `g` may exit via cooperative interruption.
-/// Short-circuits on the first interrupting site, so callers that require malformed-input
-/// rejection before an early `true` invoke `cfg_host_reach` first.
-pub fn cfg_may_interrupt(g: blood.cfg.Cfg, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>) -> bool fails { blood.Unsupported } {
+/// Interrupt mask of the ops, spliced calls, and closures of `g` (`0` = clean, `1` = `@suspend`-only,
+/// `2`/`3` = non-`@suspend` cooperative interruption).
+pub fn cfg_irq_mask(g: blood.cfg.Cfg, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>) -> u8 fails { blood.Unsupported } {
     let seen = Vec.filled(g.closures.rows.len(), 0u8)
-    let memo = Vec.filled(g.closures.rows.len(), false)
+    let memo = Vec.filled(g.closures.rows.len(), SG_IRQ_NONE)
     let no_self: Option<blood.FactsSig> = Option<blood.FactsSig>.None
     let no_group: Vec<Option<blood.FactsSig>> = []
     let n = g.ops.rows.len().to_u32()
-    if sg_ops_may_interrupt(g, g, env, slot_sigs, no_self, no_group, mut seen, mut memo, n)? { return true }
+    let mask = sg_ops_irq_mask(g, g, env, slot_sigs, no_self, no_group, mut seen, mut memo, n)?
     for ci: u64 in 0..g.closures.rows.len() {
         if seen[ci] == 0u8 {
-            if sg_closure_may_interrupt_in(g, env, slot_sigs, no_self, no_group, blood.Ordinal.of(ci), mut seen, mut memo, n)? { return true }
+            mask = mask | sg_closure_irq_mask_in(g, env, slot_sigs, no_self, no_group, blood.Ordinal.of(ci), mut seen, mut memo, n)?
         }
     }
-    false
+    mask
+}
+
+/// Whether the ops, spliced calls, or closures of `g` may exit via cooperative interruption.
+priv fn cfg_may_interrupt(g: blood.cfg.Cfg, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>) -> bool fails { blood.Unsupported } {
+    cfg_irq_mask(g, env, slot_sigs)? != SG_IRQ_NONE
 }
 
 priv fn sg_join_service_bound(acc: Option<blood.SlotBoundKind>, next: blood.SlotBoundKind) -> Option<blood.SlotBoundKind> {

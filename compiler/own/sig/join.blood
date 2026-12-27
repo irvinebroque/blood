@@ -430,7 +430,9 @@ priv fn sg_join_in(g: blood.cfg.Cfg, env: blood.Sigs, prev: blood.FactsSig, next
     s.slot_bounds = sorted_slot_bounds(bounds)
     s.unshared_extern = unshared_join(prev.unshared_extern, next.unshared_extern)
     s.host_reach = prev.host_reach | next.host_reach
-    s.may_interrupt = prev.may_interrupt || next.may_interrupt
+    let irq_mask = sg_sig_irq_mask(prev) | sg_sig_irq_mask(next)
+    s.may_interrupt = irq_mask != SG_IRQ_NONE
+    s.suspend_interrupt = irq_mask == SG_IRQ_SUSPEND
     if descend {
         s.total = prev.total && next.total
         s.deterministic = prev.deterministic && next.deterministic

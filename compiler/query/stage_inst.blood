@@ -1071,8 +1071,7 @@ fn inst_solve<R: blood_core.Reads + FrontReads>(mut ctx: R, move input: blood.li
         }
     }
     let target_os_mask: u8 = 255u8
-    let is_export: bool = cfg.header.export_name is Option.Some
-    try { target_os_mask = body_target_os_mask(mut ctx, env, is_export)? } catch {
+    try { target_os_mask = body_target_os_mask(mut ctx, env)? } catch {
         fault => record_need(mut ctx, mut waiting, fault)?
     }
     if waiting is .Some(fault) { fail fault }

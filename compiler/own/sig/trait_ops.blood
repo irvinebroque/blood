@@ -91,13 +91,15 @@ priv fn sg_trait_op(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, op:
     }
     let recv_op: Option<u32> = if !service { Option.Some { value: which } } else { Option<u32>.None }
     let host_reach = sg_call_evidence_host_reach(g.evidence, env, slot_sigs, n, evidence, recv_op, target_os_mask)?
-    let may_interrupt = sg_call_evidence_may_interrupt(g.evidence, env, slot_sigs, n, evidence, recv_op)?
+    let irq_mask = sg_call_evidence_irq_mask(g.evidence, env, slot_sigs, n, evidence, recv_op)?
+    let may_interrupt = irq_mask != SG_IRQ_NONE
+    let suspend_interrupt = irq_mask == SG_IRQ_SUSPEND
     let bounds = sg_op_slot_bounds(g, env, slot_sigs, method, args, evidence, n)?
     let worker = unshared_ext is Option.None && (!service || sg_worker_io(g, env, n, row, method.name, evidence)?)
     let deterministic = !may_interrupt && unshared_ext is Option.None && sg_op_deterministic(g, env, slot_sigs, n, service, which, method.params.len(), state_count, args, evidence)?
     let has_extra = unshared_ext is Option.Some || host_reach != 0u32 || may_interrupt
     let out = sg_seal(reads, changes, method.fails.len() + 1, result, [], blood.LoanKind.View, false, deterministic, worker, transient, escapes, bounds, seal_hash && !has_extra)
-    if has_extra { out.unshared_extern = unshared_ext; out.host_reach = host_reach; out.may_interrupt = may_interrupt; if seal_hash { out.hash = sig_hash(out) } }
+    if has_extra { out.unshared_extern = unshared_ext; out.host_reach = host_reach; out.may_interrupt = may_interrupt; out.suspend_interrupt = suspend_interrupt; if seal_hash { out.hash = sig_hash(out) } }
     out
 }
 
@@ -146,11 +148,6 @@ priv fn sg_foreign_host_cap(origin: blood.NominalOrigin, symbol: Option<str>, op
 priv fn sg_slot_host_reach(slot_sigs: Vec<Option<blood.FactsSig>>, slot: u16) -> u32 {
     let si = slot.to_u64()
     if si < slot_sigs.len() && slot_sigs[si] is Option.Some { value: cs } { cs.host_reach } else { 0u32 }
-}
-
-priv fn sg_slot_may_interrupt(slot_sigs: Vec<Option<blood.FactsSig>>, slot: u16) -> bool {
-    let si = slot.to_u64()
-    if si < slot_sigs.len() && slot_sigs[si] is Option.Some { value: cs } { cs.may_interrupt } else { false }
 }
 
 /// Host capability mask for a `foreign: true` service's `(origin, ops)` on `target_os_mask`.

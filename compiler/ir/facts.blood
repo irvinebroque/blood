@@ -195,6 +195,10 @@ pub struct FactsSig {
     /// Per-op `may_interrupt` for `SigNode.Impl` (in trait-op order) and `SigNode.Service`
     /// (in `defaults` order); empty when `!may_interrupt` or not an impl or service.
     op_may_interrupt: Vec<bool> = []
+    /// When `may_interrupt` is true, whether every interruption path in this body originates
+    /// exclusively from `@suspend` host operations (permitting Wasm resumable `@export` lowering
+    /// while keeping native fiber/`Tasks` interruption forbidden across C ABI `@export`).
+    suspend_interrupt: bool = false
 }
 
 /// One layer provider charged at a non-platform `provide` site for `Access`-time Law S1 verification.

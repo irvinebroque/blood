@@ -3585,6 +3585,11 @@ test "sg_sig_seed_same and sg_base_matches track only seed_sig_paths fields" {
     t_op_mi.hash = sig_hash(t_op_mi)
     assert !t_op_mi.hash.eq(b0.hash)
     assert sg_sig_seed_same(b0, t_op_mi)
+    let t_susp_mi = b0.clone()
+    t_susp_mi.suspend_interrupt = !b0.suspend_interrupt
+    t_susp_mi.hash = sig_hash(t_susp_mi)
+    assert !t_susp_mi.hash.eq(b0.hash)
+    assert sg_sig_seed_same(b0, t_susp_mi)
 
     // Each of the four fields read by seed_sig_paths breaks the key.
     let d_reads = b0.clone()

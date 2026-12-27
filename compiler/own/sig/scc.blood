@@ -504,8 +504,8 @@ priv fn sg_finish(input: SccMemberInput, move s: SgSolved, move publish: Option<
         diags.push(blood.Diag { code: blood.Code.ViewEscapes, site: sg_exit_site(g), args: [blood.DiagArg.Word { text: "a param keeps a borrow its published signature does not name" }] })
     }
     let final_may_interrupt: bool = if publish is Option.Some { value: held } { held.may_interrupt } else { sig.may_interrupt }
-    let wasm_resumable_export: bool = input.target_os_mask == blood.TARGET_OS_WORDS[3].bit
-    if g.header.export_name is Option.Some { value: cname } && final_may_interrupt && !wasm_resumable_export {
+    let final_suspend_interrupt: bool = if publish is Option.Some { value: held } { held.suspend_interrupt } else { sig.suspend_interrupt }
+    if g.header.export_name is Option.Some { value: cname } && final_may_interrupt && !final_suspend_interrupt {
         diags.push(blood.Diag {
             code: blood.Code.ExternSignature,
             site: sg_exit_site(g),
