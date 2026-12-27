@@ -11,6 +11,11 @@ priv fn packet_import(sig: compiler.CSignature) -> bool {
         && sig.params[1] is .Slice { writable: true } && sig.ret is .Int { scalar: .I32 }
 }
 
+priv fn owned_packet(m: compiler.BirModule, f: compiler.BirFunction) -> bool {
+    f.params.len() == 1 && byte_slice(m, f.params[0].ty) && f.params[0].convention is .Read
+        && m.types[f.return_type.to_u64()] is .Buf { elem } && is_byte(m, elem)
+}
+
 priv fn packet_export(m: compiler.BirModule, f: compiler.BirFunction) -> bool {
     f.params.len() == 2 && byte_slice(m, f.params[0].ty) && byte_slice(m, f.params[1].ty)
         && f.params[0].convention is .Read && f.params[1].convention is .Inout

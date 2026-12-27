@@ -38,6 +38,29 @@ packet signature `(input: [u8], mut output: [u8]) -> i32`. The latter becomes
 `(eqref, eqref) -> i32`. The host passes two distinct opaque GC objects and
 interprets the result according to the Blood function's own contract.
 
+For an owned byte result, select a public Blood function by its fully
+qualified name, for example
+`blood build app.reply --target wasmgc --emit cdylib -o app.wasm`.
+
+```blood
+namespace app
+
+pub fn reply(input: [u8]) -> buf<u8> {
+    let bytes = std.buf.new<u8>()
+    bytes.push(0)
+    for b in input { bytes.push(b) }
+    bytes
+}
+```
+
+The Wasm export `app.reply` has type `(eqref) -> eqref`. Pass one input
+packet and read the returned packet with the same helpers as the input.
+Use its logical length even when the underlying array has spare capacity.
+Blood owns the result through the return and JavaScript can retain the
+opaque packet after the call. This entry needs no `@export` annotation.
+Package builds keep selecting C-compatible exports. Applications own
+their input and result limits, including any framing bytes.
+
 For packet modules, `blood_gc_alloc(n)` creates a zero-filled packet.
 `blood_gc_len(packet)` returns its byte count. Use
 `blood_gc_get(packet, index)` and `blood_gc_set(packet, index, value)` for

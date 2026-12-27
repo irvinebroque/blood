@@ -48,3 +48,41 @@ test "wasmgc publishes a deterministic module and preserves it on a refused rebu
         assert std.sys.Fs.read(out)? == first
     }
 }
+
+test "wasmgc named packet entries require a public function returning owned bytes" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "blood-gc-owned")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let src = """
+            namespace app
+            pub fn reply(input: [u8]) -> buf<u8> {
+                let bytes = std.buf.new<u8>()
+                bytes.push(1)
+                for b in input { bytes.push(b) }
+                bytes
+            }
+            priv fn hidden(input: [u8]) -> buf<u8> { reply(input) }
+            pub fn scalar(input: [u8]) -> i32 { input.len().to_i32() }
+            pub fn wrong(input: [u8]) -> buf<u64> {
+                let bytes = std.buf.new<u64>()
+                bytes.push(input.len())
+                bytes
+            }
+            """
+        tgt_app(root, [("src/lib.blood", src)])?
+        let (lib, id, mounted) = drive_stage_std(dir)?
+        tgt_write("$dir/workspace.blood", if mounted { "Workspace { members: [\"app\"] }" } else { "Workspace { members: [\"app\", \"std\"] }" })?
+        let out = "$dir/reply.wasm"
+        let cmd = Command.Build { entry: "app.reply", out: out.clone(), kind: .CDylib, target: "wasmgc" }
+        k2_build_expect_ok_std(dir, "$dir/db", cmd, mut lib, id)?
+        let ok = std.sys.Fs.read(out)?
+        assert bp_wasm_magic(ok)
+        for name in ["app", "app.hidden", "app.scalar", "app.wrong"] {
+            let bad = Command.Build { entry: name.clone(), out: out.clone(), kind: .CDylib, target: "wasmgc" }
+            let refused = tgt_run_with_std(tgt_inv("$dir/db", bad), dir, mut lib, id)?
+            assert refused.code != 0
+            assert std.sys.Fs.read(out)? == ok
+        }
+    }
+}
