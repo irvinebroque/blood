@@ -1,9 +1,18 @@
 namespace blood.wasmgc
 
+priv fn element_array(m: compiler.BirModule, p: Plan, elem: u32) -> u64 fails { compiler.BodyGap } {
+    match m.types[elem.to_u64()] {
+        .Scalar { scalar: .I64 } | .Scalar { scalar: .U64 } => p.shapes.len()
+        .Scalar { scalar: .U8 } | .Bool => p.shapes.len() + 2
+        .Str | .Struct | .Enum | .Tuple => p.shapes.len() + 4
+        _ => fail compiler.BodyGap { reason: "unsupported buffer element" }
+    }
+}
+
 priv fn array_id(m: compiler.BirModule, p: Plan, ty: u32) -> u64 fails { compiler.BodyGap } {
     match m.types[base_type(m, ty)] {
         .Str => p.shapes.len() + 2
-        .Buf { elem } | .Slice { elem } => if is_byte(m, elem) { p.shapes.len() + 2 } else { p.shapes.len() }
+        .Buf { elem } | .Slice { elem } => element_array(m, p, elem)?
         _ => fail compiler.BodyGap { reason: "expected a sequence descriptor" }
     }
 }
@@ -85,7 +94,7 @@ priv fn resize(mut out: binfmt.ByteSink, id: u64, tmp: u64, size: u64, grow: boo
     out.push_u8(0x0b)
 }
 
-priv fn grow_bytes(mut out: binfmt.ByteSink, id: u64, tmp: u64, used: u64, size: u64) {
+priv fn grow_buffer(mut out: binfmt.ByteSink, id: u64, tmp: u64, used: u64, size: u64) {
     span(mut out, id, tmp, used, 0)
     check_size(mut out, size)
     size32(mut out, size)

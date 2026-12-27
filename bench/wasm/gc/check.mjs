@@ -64,6 +64,9 @@ export function checkPackets(module) {
   function check(condition) {
     if (!condition) throw new Error('incorrect packet result');
   }
+  for (const size of [1n, 2n, 3n, 17n, 65n]) {
+    for (let i = 0n; i < size; i++) check(e.copies(size, i) === i * 2n + BigInt(i % 3n === 0n));
+  }
   const text = new TextEncoder().encode('aλxλaλaλ');
   const boundaries = [0, 1, 3, 4, 6, 7, 9, 10, 12];
   for (const i of boundaries) for (const j of boundaries) {
@@ -109,6 +112,18 @@ export function checkPackets(module) {
       value >>= 7n;
     }
     return [...bytes, Number(value)];
+  }
+  for (const count of [0, 1, 32, 127, 128, 513]) {
+    const messages = Array.from({ length: count }, (_, i) => i % 3 ? 'λ' : 'a');
+    const bytes = varint(BigInt(count));
+    for (const message of messages) {
+      const text = new TextEncoder().encode(message);
+      bytes.push(0, text.length, ...text);
+    }
+    const out = e.blood_gc_alloc(count);
+    check(e.batch(packet(bytes), out) === count);
+    check(messages.every((value, i) => e.blood_gc_get(out, i) === Number(value === messages[i - 1])));
+    check(e.batch(packet(bytes.slice(0, -1)), out) === -1);
   }
   for (const id of [-(1n << 63n), -1n, 0n, 63n, 64n, (1n << 63n) - 1n]) {
     for (const count of [0, 1, 15, 16, 31, 32, 33, 64, 127, 128, 1024]) {

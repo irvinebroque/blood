@@ -34,7 +34,13 @@ priv fn function_body(m: compiler.BirModule, p: Plan, f: compiler.BirFunction, u
         let block = f.blocks[i]
         if block.id.to_u64() != i { fail compiler.BodyGap { reason: "non-contiguous block ids" } }
         if dispatch { out.push_u8(0x0b) }
-        for inst in block.insts { instruction(mut out, m, p, f, inst.op)? }
+        for inst in block.insts {
+            instruction(mut out, m, p, f, inst.op)?
+            match inst.ownership {
+                .Some(.Copy { dst, .. }) | .Some(.CopyReg { dst, .. }) => copy_owner(mut out, m, p, f, dst)?
+                _ => ()
+            }
+        }
         terminate(mut out, f, block.term, pc, count - i, updates)?
     }
     if dispatch { out.push_bytes([0x0b, 0, 0x0b, 0]) }
@@ -89,7 +95,13 @@ priv fn instruction(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f:
             }
             dst
         }
-        .LoadPlace { dst, place } => { load(mut out, m, p, f, place)?; dst }
+        .TypeSize { dst, ty, query } => {
+            let memo = compiler.abi_memo_at(m, .B32)
+            let bits = compiler.layout_query(m, mut memo, ty, query) ?? fail compiler.BodyGap { reason: "unknown wasm32 layout" }
+            constant(mut out, bits, true)
+            dst
+        }
+        .LoadPlace { dst, place } | .LendPlace { dst, place } => { load(mut out, m, p, f, place)?; dst }
         .StorePlace { place, src } => {
             store(mut out, m, p, f, place, src)?
             return

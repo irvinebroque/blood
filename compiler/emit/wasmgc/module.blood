@@ -87,7 +87,7 @@ priv fn encode(m: compiler.BirModule, roots: Set<u32>, allow_imports: bool) -> V
     let funcs = binfmt.ByteSink.new()
     let exports = binfmt.ByteSink.new()
     let code = binfmt.ByteSink.new()
-    let heap_count = p.shapes.len() + (if p.sequences { 4u64 } else { 0u64 })
+    let heap_count = p.shapes.len() + (if p.references { 6u64 } else if p.sequences { 4u64 } else { 0u64 })
     // One recursive group lets nominal types refer to later definitions or themselves.
     let groups = if p.shapes.is_empty() { 0u64 } else { 1u64 }
     index(mut types, groups + heap_count - p.shapes.len() + p.imports.len() + rows.len() + helpers)
@@ -108,6 +108,7 @@ priv fn encode(m: compiler.BirModule, roots: Set<u32>, allow_imports: bool) -> V
     if p.sequences {
         sequence_type(mut types, p.shapes.len(), 0x7e)
         sequence_type(mut types, p.shapes.len() + 2, 0x78)
+        if p.references { sequence_type(mut types, p.shapes.len() + 4, 0x6d) }
     }
     index(mut imports, p.imports.len())
     for i in 0..p.imports.len() {
@@ -134,7 +135,7 @@ priv fn encode(m: compiler.BirModule, roots: Set<u32>, allow_imports: bool) -> V
         for param in f.params {
             if param.convention is .Inout && !packet {
                 let ty = m.types[param.ty.to_u64()]
-                if exported || !(ty is .Buf || ty is .Slice || ty is .Struct) { fail compiler.BodyGap { reason: "unsupported mutable parameter" } }
+                if exported || !(ty is .Buf || ty is .Slice || ty is .Struct || ty is .Scalar || ty is .Bool) { fail compiler.BodyGap { reason: "unsupported mutable parameter" } }
             }
             parameter(mut types, m, p, param.ty, exported && !packet)?
         }

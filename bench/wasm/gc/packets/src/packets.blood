@@ -33,3 +33,45 @@ pub fn same(i: u64, j: u64, count: u64) -> i32 {
     let text = "aλxλaλaλ"
     if text[i..i + count] == text[j..j + count] { 1 } else { 0 }
 }
+
+@export("copies")
+pub fn copies(size: u64, pos: u64) -> i64 {
+    let labels: Vec<str> = []
+    let flags: Vec<bool> = []
+    let messages: Vec<Message> = []
+    for i in 0..size {
+        let flag = i % 3 == 0
+        let label = if flag { "λ" } else { "x" }
+        labels.push(label.clone())
+        flags.push(flag)
+        messages.push(Message { id: i.to_i64(), text: label.clone() })
+    }
+    let saved = labels.clone()
+    let mask = flags.clone()
+    let items = messages.clone()
+    labels[pos] = "changed"
+    flags[pos] = !flags[pos]
+    messages[pos] = Message { id: -1, text: "changed" }
+    labels.push("extra")
+    if saved.len() != size || saved[pos] != items[pos].text || mask[pos] != (saved[pos] == "λ") { return -2 }
+    if saved[pos] == labels[pos] || mask[pos] == flags[pos] || items[pos].id == messages[pos].id { return -3 }
+    items[pos].id * 2 + (if mask[pos] { 1 } else { 0 })
+}
+
+@export("batch")
+pub fn batch(input: [u8], mut output: [u8]) -> i32 {
+    let messages: Vec<Message> = try {
+        let reader = bind.reader_with_limit(input, 65536)?
+        let value: Vec<Message> = bind.Pack.unpack(input, mut reader)?
+        bind.finished(input, reader)?
+        value
+    } catch { Malformed { .. } | bind.TooLarge { .. } => return -1 }
+    if messages.len() > output.len() { return -2 }
+    let previous: Option<str> = .None
+    for i in 0..messages.len() {
+        let current = Option.Some(messages[i].text.clone())
+        output[i] = if previous == current { 1 } else { 0 }
+        previous = move current
+    }
+    messages.len().to_i32()
+}

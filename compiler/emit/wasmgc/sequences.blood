@@ -29,6 +29,15 @@ priv fn address(mut out: binfmt.ByteSink, id: u64, source: u64, pos: u64) {
     out.push_bytes([0xa7, 0x6a])
 }
 
+priv fn read_element(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, ty: u32, source: u64, pos: u64, elem: u32) fails { compiler.BodyGap } {
+    let id = array_id(m, p, ty)?
+    read_at(mut out, id, source, pos, id == p.shapes.len() + 2)
+    match m.types[base_type(m, elem)] {
+        .Struct | .Enum | .Tuple => cast_ref(mut out, record_index(m, p, elem)?)
+        _ => ()
+    }
+}
+
 priv fn read_at(mut out: binfmt.ByteSink, id: u64, source: u64, pos: u64, byte: bool) {
     // Check the original i64 before wrapping to an array index.
     get(mut out, pos)
@@ -114,7 +123,7 @@ priv fn copy_data(mut out: binfmt.ByteSink, id: u64, source: u64) {
 
 // Both concatenation and conversion from a borrowed byte slice produce
 // owned strings. Later writes to the source must leave the result intact.
-priv fn owned_string(mut out: binfmt.ByteSink, id: u64, left: u64, right: Option<u64>, data: u64) {
+priv fn copy_sequence(mut out: binfmt.ByteSink, id: u64, left: u64, right: Option<u64>, data: u64) {
     part(mut out, id, left, 2)
     if right is .Some(next) {
         part(mut out, id, next, 2)
@@ -139,6 +148,33 @@ priv fn owned_string(mut out: binfmt.ByteSink, id: u64, left: u64, right: Option
     cast_ref(mut out, id)
     out.push_bytes([0xfb, 15])
     gc(mut out, 0, id + 1)
+}
+
+// A Blood copy owns separate storage. The copied array can share its
+// immutable elements. Discovery rejects elements with a mutable buffer.
+priv fn copy_owner(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: compiler.BirFunction, dst: u32) fails { compiler.BodyGap } {
+    let ty = f.reg_types[dst.to_u64()]
+    if !owns_buffer(m, ty)? { return }
+    let value = reg(f, dst)
+    let tmp = scratch(f)
+    if m.types[ty.to_u64()] is .Buf {
+        copy_sequence(mut out, array_id(m, p, ty)?, value, .None, tmp)
+    } else if m.types[ty.to_u64()] is .Struct {
+        let id = record_index(m, p, ty)?
+        let fields = p.shapes.values_view()[id].fields
+        for i in 0..fields.len() {
+            get(mut out, value)
+            field(mut out, id, i)
+            if m.types[fields[i].to_u64()] is .Buf {
+                set(mut out, tmp)
+                copy_sequence(mut out, array_id(m, p, fields[i])?, tmp, .None, tmp + 1)
+            } else if owns_buffer(m, fields[i])? {
+                fail compiler.BodyGap { reason: "copy of a nested mutable buffer" }
+            }
+        }
+        gc(mut out, 0, id)
+    } else { fail compiler.BodyGap { reason: "copy of a mutable buffer" } }
+    set(mut out, value)
 }
 
 priv fn append_item(mut out: binfmt.ByteSink, id: u64, src: u64, elem: u64) {
@@ -197,13 +233,13 @@ priv fn sequence(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: co
             equal_text(mut out, text, reg(f, lhs), reg(f, rhs), tmp + 2, reg(f, dst))
             return
         }
-        .StrConcat { dst, lhs, rhs } => { owned_string(mut out, text, reg(f, lhs), .Some(reg(f, rhs)), tmp); dst }
+        .StrConcat { dst, lhs, rhs } => { copy_sequence(mut out, text, reg(f, lhs), .Some(reg(f, rhs)), tmp); dst }
         .StrSlice { dst, src, start, end, .. } => { subrange(mut out, text, reg(f, src), reg(f, start), reg(f, end), true); dst }
         .StrLen { dst, src } => { get(mut out, reg(f, src)); length(mut out, text); dst }
         .StrByte { dst, src, index: pos, .. } => { read_at(mut out, text, reg(f, src), reg(f, pos), true); dst }
-        .StrFromUtf8Unchecked { dst, src } => { owned_string(mut out, text, reg(f, src), .None, tmp); dst }
+        .StrFromUtf8Unchecked { dst, src } => { copy_sequence(mut out, text, reg(f, src), .None, tmp); dst }
         .BufNew { dst, elem_ty } => {
-            let id = if is_byte(m, elem_ty) { text } else { words }
+            let id = element_array(m, p, elem_ty)?
             constant(mut out, 0, false)
             gc(mut out, 7, id)
             constant(mut out, 0, false)
@@ -212,7 +248,7 @@ priv fn sequence(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: co
             dst
         }
         .BufFilled { dst, count, elem_ty, elem } => {
-            let id = if is_byte(m, elem_ty) { text } else { words }
+            let id = element_array(m, p, elem_ty)?
             check_size(mut out, reg(f, count))
             get(mut out, reg(f, elem))
             size32(mut out, reg(f, count))
@@ -246,8 +282,7 @@ priv fn sequence(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: co
         .BufGet { dst, source: .Place { place }, index: pos, take: false, .. } => {
             load(mut out, m, p, f, place)?
             set(mut out, tmp)
-            let id = array_id(m, p, compiler.place_ty(f, place))?
-            read_at(mut out, id, tmp, reg(f, pos), id == text)
+            read_element(mut out, m, p, compiler.place_ty(f, place), tmp, reg(f, pos), f.reg_types[dst.to_u64()])?
             dst
         }
         .LoadLe { dst, is_u64, src, index: pos, .. } => {
@@ -271,8 +306,7 @@ priv fn sequence(mut out: binfmt.ByteSink, m: compiler.BirModule, p: Plan, f: co
             set(mut out, tmp)
             let id = array_id(m, p, compiler.place_ty(f, place))?
             if op is .BufGrowU8 { used: live, .. } {
-                if id != text { fail compiler.BodyGap { reason: "reserve for non-byte buffer" } }
-                grow_bytes(mut out, id, tmp, reg(f, live), reg(f, new_cap))
+                grow_buffer(mut out, id, tmp, reg(f, live), reg(f, new_cap))
             } else { resize(mut out, id, tmp, reg(f, new_cap), false) }
             return
         }

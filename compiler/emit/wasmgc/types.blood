@@ -16,6 +16,7 @@ priv struct Plan {
     priv imports: Map<str, compiler.CSignature> = Map.new()
     priv functions: Map<u32, u64> = Map.new()
     priv sequences: bool = false
+    priv references: bool = false
     priv packets: bool = false
 }
 
@@ -31,9 +32,6 @@ priv fn discover(m: compiler.BirModule, rows: Vec<u64>) -> Plan fails { compiler
         for block in f.blocks {
             for inst in block.insts {
                 match inst.ownership {
-                    .Some(.Copy { dst, .. }) | .Some(.CopyReg { dst, .. }) => {
-                        if owns_buffer(m, f.reg_types[dst.to_u64()])? { fail compiler.BodyGap { reason: "copy of a mutable buffer" } }
-                    }
                     .Some(.BeginEdit) | .Some(.CommitEdit) => fail compiler.BodyGap { reason: "runtime cell edit" }
                     _ => ()
                 }
@@ -73,8 +71,11 @@ priv fn discover(m: compiler.BirModule, rows: Vec<u64>) -> Plan fails { compiler
                 p.shapes.insert(.Tuple(ty), Shape { fields: items.clone() })
             }
             .Buf { elem } | .Slice { elem } => {
-                if !(is_byte(m, elem) || m.types[elem.to_u64()] is .Scalar { scalar: .I64 } || m.types[elem.to_u64()] is .Scalar { scalar: .U64 }) {
-                    fail compiler.BodyGap { reason: "buffers require u8, i64 or u64 elements" }
+                let id = element_array(m, p, elem)?
+                if id == p.shapes.len() + 4 {
+                    if owns_buffer(m, elem)? { fail compiler.BodyGap { reason: "nested mutable buffer element" } }
+                    p.references = true
+                    pending.push(elem)
                 }
                 p.sequences = true
             }
