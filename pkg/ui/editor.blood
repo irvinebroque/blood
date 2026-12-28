@@ -193,3 +193,65 @@ pub fn Scene.detach_editor<Msg, Other>(mut w: Scene<Msg>, mut dest: Scene<Other>
     dest.pending = dest.pending.join(.Rebuild(.Msg))
     true
 }
+
+/// A change belongs to one document, one pane incarnation and one text revision.
+pub struct EditorChange {
+    priv link: ui.engine.EditorTarget
+    priv rev: u64
+    pub change: ui.FieldChange
+}
+
+pub fn SharedDocument.text(s: SharedDocument) -> view str from { s } { s.doc.text() }
+
+/// Routes keyboard, clipboard and composition through the app's message loop.
+/// Application policy can decline the change or pass it to SharedDocument.apply_change.
+@inline
+pub fn View.controlled_editor<Msg>(mut v: View<Msg>, key: str, label: str, s: SharedDocument,
+    owner: ui.authority.Owner, send: |move ui.EditorChange| -> Msg) {
+    let before = v.fields.len()
+    v.editor(key, label, s, owner)
+    if v.fields.len() == before { return }
+    v.fields[before].controlled = true
+    let .Some(request) = v.request else { return }
+    if request.route.target.owner.key != v.last_id().bits { return }
+    v.probe_target_seen = true
+    let .Some(link) = request.editor else { return }
+    if v.fields[before].read_only || v.fields[before].editor != .Some(link) { return }
+    let rev = request.change.basis ?? request.route.text_rev
+    if rev != s.doc.rev() { return }
+    let pending = std.mem.replace(mut v.request, .None)
+    if pending is .Some(item) {
+        v.reply = .Some(send(EditorChange { link, rev, change: move item.change }))
+    }
+}
+
+/// Recheck the target at delivery. A peer edit or a pane move invalidates old offsets.
+pub fn SharedDocument.apply_change(mut s: SharedDocument, input: EditorChange) -> bool {
+    let owner = input.link.target.owner
+    if input.link.document != s.owner || input.rev != s.doc.rev() { return false }
+    let .Some(right) = s.lifetimes.right(owner.key) else { return false }
+    if !right.enabled || right.target != input.link.target { return false }
+    let .Some(pane) = s.session(owner) else { return false }
+    let sel = input.change.selection
+    let edit: ui.doc.Edit = match input.change.operation {
+        .Select => return s.position(owner, input.rev, sel, pane.scroll_y)
+        .Undo => .Undo
+        .Redo => .Redo
+        .Type | .Paste | .Commit => .Replace { selection: sel, text: input.change.text.clone() }
+        .Cut | .Backspace | .ForwardDelete => {
+            if sel.anchor == sel.caret {
+                if input.change.operation is .Cut { return false }
+                let at = ui.doc.boundary(s.doc.text(), sel.caret, .Before)
+                sel.anchor = at
+                sel.caret = if input.change.operation is .Backspace {
+                    s.doc.text().prev_grapheme(at)
+                } else { s.doc.text().next_grapheme(at) }
+                if sel.caret == at { return false }
+            }
+            .Replace { selection: sel, text: "" }
+        }
+    }
+    let .Some(delta) = s.commit(owner, input.rev, edit) else { return false }
+    let caret = delta.at + delta.inserted_len
+    s.position(owner, delta.rev, ui.doc.Selection { anchor: caret, caret }, pane.scroll_y)
+}

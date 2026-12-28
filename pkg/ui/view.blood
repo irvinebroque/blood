@@ -1117,7 +1117,7 @@ namespace ui
 
 priv fn clone_field_request(req: Option<ui.engine.FieldRequest>) -> Option<ui.engine.FieldRequest> {
     match req {
-        .Some(r) => .Some(ui.engine.FieldRequest { route: r.route, change: r.change.clone() })
+        .Some(r) => .Some(ui.engine.FieldRequest { route: r.route, editor: r.editor, change: r.change.clone() })
         .None => .None
     }
 }
@@ -2029,6 +2029,7 @@ pub struct FieldBinding {
     read_only: bool = false
     pub input_owner: FieldBinding.InputOwner = .Scene
     editor: Option<EditorTarget> = .None
+    controlled: bool = false
     /// Scrollable top inset (pt) above a multiline field's resting text rect.
     pub top_inset: f32 = 0.0
     /// Vertical scroll offset (pt, >= 0) applied when the scene paints a multiline field.
@@ -2050,6 +2051,7 @@ pub enum FieldBinding.InputOwner {
 }
 
 pub struct FieldRequest {
+    editor: Option<EditorTarget> = .None
     route: ui.authority.FieldRoute
     change: ui.FieldChange
 }

@@ -447,10 +447,13 @@ fn current_span<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<(u32, u32)> {
 }
 
 @budget(max_heap_allocs: 0)
-fn focused_single_field<Msg>(w: ui.Scene<Msg>) -> Option<FieldBinding> {
+fn FieldBinding.accepts_input(f: FieldBinding) -> bool { f.kind is .SingleLine || f.controlled }
+
+@budget(max_heap_allocs: 0)
+fn focused_editable_field<Msg>(w: ui.Scene<Msg>) -> Option<FieldBinding> {
     let .Some(caret) = w.eph.caret else { return .None }
     let .Some(f) = current_field(w, caret.field) else { return .None }
-    if f.kind is .SingleLine && !f.read_only { .Some(f) } else { .None }
+    if f.accepts_input() && !f.read_only { .Some(f) } else { .None }
 }
 
 @budget(max_heap_allocs: 0)
@@ -516,7 +519,7 @@ priv fn deferred_selection_step<Msg>(scene: ui.Scene<Msg>) -> DeferredSelectionS
     if id.is_none() || deferred.owner.key != id.bits { return .Discard }
     if field_busy_local(scene, id) { return .Keep }
     let .Some(field) = current_field(scene, id) else { return .Discard }
-    if !(field.kind is .SingleLine) || field.read_only { return .Discard }
+    if !field.accepts_input() || field.read_only { return .Discard }
     if field_owner(scene, id) != deferred.owner || field.text_rev != deferred.text_rev {
         return .Discard
     }
@@ -566,7 +569,7 @@ fn reconcile_field_selection<Msg>(mut w: ui.Scene<Msg>) -> bool {
     let id = w.eph.focus
     if id.is_none() { return false }
     let .Some(f) = current_field(w, id) else { return false }
-    if !(f.kind is .SingleLine) { return false }
+    if !f.accepts_input() { return false }
     if f.read_only {
         let changed = false
         if w.eph.caret is .Some(c) && c.field == id { w.eph.caret = .None; changed = true }
@@ -660,7 +663,7 @@ fn field_change_at<Msg>(w: ui.Scene<Msg>,
 fn mirror_direct_field_selection<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, owner_before: ui.authority.Owner) {
     if w.eph.focus != field || field_owner(w, field) != owner_before { return }
     let .Some(fresh) = current_field(w, field) else { return }
-    if !(fresh.kind is .SingleLine) || fresh.read_only { return }
+    if !fresh.accepts_input() || fresh.read_only { return }
     let next = DeclaredSelection {
         owner: owner_before
         text_rev: fresh.text_rev
@@ -682,7 +685,7 @@ fn finish_field_change<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, operation: ui.Fi
     owner_before: ui.authority.Owner, prev_decl: Option<DeclaredSelection>) {
     if w.eph.focus != field || field_owner(w, field) != owner_before { return }
     if current_field(w, field) is .Some(fresh) {
-        if !(fresh.kind is .SingleLine) || fresh.read_only { return }
+        if !fresh.accepts_input() || fresh.read_only { return }
         let next = DeclaredSelection {
             owner: owner_before
             text_rev: fresh.text_rev
@@ -814,7 +817,7 @@ pub fn host_clipboard_write(host: u64, text: str) -> bool needs { ui.WindowHost 
 fn host_write_selection<Msg>(mut w: ui.Scene<Msg>, host: u64, id: ui.Id) -> ui.HostClip needs { ui.WindowHost } {
     let _ = flush_deferred_selection(mut w)
     let .Some(r) = w.field_route(id) else { return .Rejected }
-    if !(r.kind is .SingleLine) { return .Rejected }
+    if !(r.kind is .SingleLine) && !(current_field(w, id) is .Some(f) && f.controlled) { return .Rejected }
     let .Some(sel_text) = field_selection_text(w, id) else { return .Rejected }
     if !host_clipboard_write(host, sel_text) { return .Rejected }
     w.clipboard = move sel_text
@@ -832,7 +835,7 @@ pub fn sync_field_clipboard_in<Msg>(mut w: ui.Scene<Msg>, host: u64, ev: ui.engi
     let edit = ui.edit_key(key, mods)
     if !(edit is .Copy | .Cut | .Paste) { return }
     if ui.bound_key_slot(w, key, mods) is .Some { return }
-    let .Some(f) = focused_single_field(w) else { return }
+    let .Some(f) = focused_editable_field(w) else { return }
     match edit {
         .Paste => {
             w.clipboard_dirty = false
@@ -886,7 +889,7 @@ fn field_paste<Msg>(mut w: ui.Scene<Msg>, field: ui.Id) -> Option<PendingField> 
     let gate = w.host_clip
     w.host_clip = .Local
     if gate is .Rejected || w.clipboard.len == 0 { return .None }
-    let clean = ui.field_single_line(w.clipboard)
+    let clean = if current_field(w, field) is .Some(f) && f.controlled { w.clipboard.clone() } else { ui.field_single_line(w.clipboard) }
     if clean.len == 0u64 { return .None }
     field_change(mut w, field, ui.FieldOperation.Paste, move clean)
 }
@@ -922,8 +925,10 @@ priv fn field_single_line_with_cursors(text: str, cursor_start: u32, cursor_end:
 }
 
 fn field_preedit<Msg>(mut w: ui.Scene<Msg>, text: str, cursor_start: u32, cursor_end: u32) -> bool {
-    let .Some(f) = focused_single_field(w) else { return false }
-    let (clean, cs, ce) = field_single_line_with_cursors(text, cursor_start, cursor_end)
+    let .Some(f) = focused_editable_field(w) else { return false }
+    let (clean, cs, ce) = if f.controlled {
+        (text.clone(), cursor_start, cursor_end)
+    } else { field_single_line_with_cursors(text, cursor_start, cursor_end) }
     if clean.len == 0u64 {
         return w.eph.clear_preedit()
     }
@@ -932,10 +937,10 @@ fn field_preedit<Msg>(mut w: ui.Scene<Msg>, text: str, cursor_start: u32, cursor
 }
 
 fn field_commit<Msg>(mut w: ui.Scene<Msg>, text: str, composed: bool) -> CommitPrep {
-    let .Some(f) = focused_single_field(w) else { return CommitPrep { pending: .None, had: false } }
+    let .Some(f) = focused_editable_field(w) else { return CommitPrep { pending: .None, had: false } }
     let field = f.id
     let (had, pre) = w.eph.take_commit_preedit(field)
-    let clean = ui.field_single_line(text)
+    let clean = if f.controlled { text.clone() } else { ui.field_single_line(text) }
     if clean.len == 0u64 {
         let flushed = flush_deferred_selection(mut w)
         return CommitPrep { pending: .None, had: had || flushed }
@@ -952,7 +957,7 @@ fn field_commit<Msg>(mut w: ui.Scene<Msg>, text: str, composed: bool) -> CommitP
 @budget(max_heap_allocs: 0)
 fn place_field_focus<Msg>(mut w: ui.Scene<Msg>, id: ui.Id) -> bool {
     let .Some(f) = current_field(w, id) else { return false }
-    if !(f.kind is .SingleLine) || f.read_only { return false }
+    if !f.accepts_input() || f.read_only { return false }
     let owner = field_owner(w, id)
     w.eph.focus_owner = .Some(owner)
     ack_declared_selection(mut w, owner, f)
@@ -1011,7 +1016,7 @@ priv fn clamp_field_offset(bytes: [u8], at: u32, len: u32, pos: u64) -> u32 {
 fn prior_field_sel<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> Option<ui.doc.Selection> {
     if id.is_none() { return .None }
     let f = current_field(w, id)?
-    if !(f.kind is .SingleLine) { return .None }
+    if !f.accepts_input() { return .None }
     let raw = input_selection(w, id, f)
     let .Some(span) = current_span(w, id) else { return .Some(f.selection) }
     let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
@@ -1027,7 +1032,7 @@ fn prior_field_sel<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> Option<ui.doc.Selection>
 @budget(max_heap_allocs: 0)
 fn place_field_hit<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, x: f32, keep: Option<ui.doc.Selection>) -> bool {
     let .Some(f) = current_field(w, id) else { return false }
-    if !(f.kind is .SingleLine) || f.read_only { return false }
+    if !f.accepts_input() || f.read_only { return false }
     let owner = field_owner(w, id)
     let acquiring = match w.eph.declared_selection {
         .Some(d) => d.owner != owner
@@ -1039,7 +1044,7 @@ fn place_field_hit<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, x: f32, keep: Option<ui
     let canceled = if w.eph.preedit is .Some(p) && p.field == id { w.eph.cancel_preedit() } else { false }
     let fallback = keep ?? f.selection
     let .Some(route) = w.pointer_field_route(id) else { return sync_field_eph(mut w, id, fallback) || canceled }
-    if !(route.kind is .SingleLine) { return canceled }
+    if !(route.kind is .SingleLine) { return sync_field_eph(mut w, id, fallback) || canceled }
     let .Some(df) = w.pointer_displayed_field(route.target) else { return sync_field_eph(mut w, id, fallback) || canceled }
     if route.text_rev != f.text_rev {
         return sync_field_eph(mut w, id, fallback) || canceled
