@@ -3894,12 +3894,20 @@ pub fn Scene.dispatch_pick<A: App<Msg>, Msg: std.Clone>(mut w: Scene<Msg>, mut a
     pump_input_app(mut w, mut app, mut drv, move pump)
 }
 
-/// Internal to `pkg/ui`: starts a scratch single-line field edit request if `id` is admitted.
+/// Internal to `pkg/ui`: starts a scratch field edit request if `id` is admitted.
 fn begin_edit_field<Msg>(mut w: Scene<Msg>, id: ui.Id, change: ui.FieldChange) -> bool {
     w.hover_only_paint = false
     let .Some(route) = w.field_route(id) else { return false }
-    if !(route.kind is .SingleLine) { return false }
-    begin_request(mut w, ui.engine.FieldRequest { route, change: change.clone() })
+    let editor: Option<ui.engine.EditorTarget> = .None
+    if route.kind is .MultiLine {
+        let .Some(f) = ui.engine.current_field(w, id) else { return false }
+        if !f.controlled || f.read_only { return false }
+        for link in w.routing.displayed.editors {
+            if link.field == id && f.editor == .Some(link) { editor = .Some(link); break }
+        }
+        if editor is .None { return false }
+    }
+    begin_request(mut w, ui.engine.FieldRequest { route, editor, change: change.clone() })
     true
 }
 
@@ -3936,7 +3944,7 @@ fn finish_edit_field_draft<Msg>(mut w: Scene<Msg>) -> ui.engine.EditDraft<Msg> {
     }
 }
 
-/// Bridge a single-line field constructor using `draw` and `on`. The request
+/// Bridge a controlled field constructor using `draw` and `on`. The request
 /// is data only, already admitted by owner and epoch. Scratch owns its answer;
 /// it cannot change the frame's declaration, geometry, messages or focus.
 @inline
@@ -3970,7 +3978,7 @@ pub fn Scene.edit_field_with<A, Msg: std.Clone + std.Storable>(
     drv.edited()
 }
 
-/// Bridge a single-line field constructor in the current image. The request
+/// Bridge a controlled field constructor in the current image. The request
 /// is data only, already admitted by owner and epoch. Scratch owns its answer;
 /// it cannot change the frame's declaration, geometry, messages or focus.
 pub fn Scene.edit_field<A: App<Msg>, Msg: std.Clone>(mut w: Scene<Msg>, mut app: A, id: ui.Id, change: ui.FieldChange) -> bool {
@@ -4106,23 +4114,23 @@ priv fn is_function_key_scalar(scalar: u32) -> bool {
 
 namespace ui.engine
 
-/// Reports whether an admitted, unoccluded, focused scene-edited single-line field (not behind a
+/// Reports whether an admitted, unoccluded, focused scene-edited field (not behind a
 /// displayed full-viewport modal, and excluding `View.platform_field`) claims `(key, mods)` ahead
 /// of window and scope `View.key` shortcuts (after focus-owned `View.on_key` and non-`Hotkey`
 /// `View.on_input`). Mirrors `own_key` and `own_edit`, leaving `Tab`, `Enter`, `Escape`, and
 /// empty-selection copy/cut to `View.key`.
 priv fn focused_field_claims_key<Msg>(scene: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mods) -> bool {
-    let .Some(field) = focused_single_field(scene) else { return false }
+    let .Some(field) = focused_editable_field(scene) else { return false }
     if !(field.input_owner is .Scene) { return false }
     if scene.routing.displayed.is_occluded(field.id) { return false }
     let .Some(route) = scene.field_route(field.id) else { return false }
-    if !(route.kind is .SingleLine) { return false }
+    if route.kind != field.kind { return false }
     let layer = displayed_field_layer(scene.routing.displayed, route.target)
     if ui.is_behind_modal(scene.routing.displayed.top_modal, layer) { return false }
     match ui.edit_key(key, mods) {
         .Move | .Delete | .SelectAll | .Paste | .Undo | .Redo => true
         .Copy | .Cut => focused_field_has_selection(scene, field)
-        .Pass => plain_field_key(key, mods)
+        .Pass => plain_field_key(key, mods) || (field.controlled && key is .Enter && !mods.cmd && !mods.ctrl && !mods.opt)
     }
 }
 
@@ -4228,7 +4236,10 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
             (paint_if(moved || field_moved), .Done)
         }
         ui.KeyIn.Enter | ui.KeyIn.Space => {
-            if key is ui.KeyIn.Space && ui.engine.focused_single_field(w) is .Some {
+            if key is .Enter && ui.engine.focused_editable_field(w) is .Some(f) && f.controlled {
+                return (.Idle, field_action(ui.engine.field_type(mut w, f.id, "\n")))
+            }
+            if key is ui.KeyIn.Space && ui.engine.focused_editable_field(w) is .Some {
                 let field = w.eph.focus
                 return (.Idle, field_action(ui.engine.field_type(mut w, field, " ")))
             }
@@ -4246,7 +4257,7 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
             if is_function_key_scalar(ch) {
                 return (ui.engine.FrameKind.Idle, .Done)
             }
-            if ui.engine.focused_single_field(w) is .Some {
+            if ui.engine.focused_editable_field(w) is .Some {
                 let field = w.eph.focus
                 let text = std.text.from_scalar(ch)
                 return (.Idle, field_action(ui.engine.field_type(mut w, field, move text)))
@@ -4254,7 +4265,7 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
             (ui.engine.FrameKind.Idle, .Done)
         }
         ui.KeyIn.Up | ui.KeyIn.Down => {
-            if !std.os.macos() || ui.engine.focused_single_field(w) is .None { return (.Idle, .Done) }
+            if !std.os.macos() || ui.engine.focused_editable_field(w) is .None { return (.Idle, .Done) }
             (ui.engine.step_caret_key(mut w, .Line, key is ui.KeyIn.Down, mods.shift), .Done)
         }
         ui.KeyIn.Escape => (ui.engine.collapse_field_selection(mut w), .Done)
@@ -4262,13 +4273,13 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
     }
 }
 
-/// Applies one decoded editing chord to the focused single-line field. Clipboard, history and
+/// Applies one decoded editing chord to the focused editable field. Clipboard, history and
 /// deletion need an editable field; caret moves also walk a read-only field's caret.
 priv fn own_edit<Msg>(mut w: ui.Scene<Msg>, edit: ui.EditKey) -> (ui.engine.FrameKind, InputAction<Msg>) {
     if edit is ui.EditKey.Move { unit, right, extend } {
         return (ui.engine.step_caret_key(mut w, unit, right, extend), .Done)
     }
-    let .Some(f) = ui.engine.focused_single_field(w) else {
+    let .Some(f) = ui.engine.focused_editable_field(w) else {
         // Backspace with no editable field keeps its old meaning: step the caret left.
         let back = match edit {
             ui.EditKey.Delete { unit, right } => unit is .Grapheme && !right

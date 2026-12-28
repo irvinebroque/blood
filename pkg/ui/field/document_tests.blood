@@ -1,0 +1,104 @@
+namespace ui
+
+priv struct Writing {
+    book: ui.SharedDocument
+    pane: ui.authority.Owner
+    edits: u64 = 0
+    held: Option<ui.EditorChange> = .None
+    defer_edit: bool = false
+}
+
+impl ui.App<ui.EditorChange> for Writing {
+    fn draw(a: Writing, mut v: ui.View<ui.EditorChange>) {
+        v.col("root", ui.Box {}, |mut v| {
+            v.controlled_editor("body", "Body", a.book, a.pane, |move edit| move edit)
+        })
+    }
+
+    fn on(mut a: Writing, edit: ui.EditorChange, mut _cmds: ui.Cmds<ui.EditorChange>) {
+        if a.defer_edit { a.held = .Some(edit.clone()); return }
+        if a.book.apply_change(edit) { a.edits += 1 }
+    }
+}
+
+test "a controlled document keeps distinct pastes, composition and history through scene input" {
+    let w = ui.Scene.open_in<ui.EditorChange>(1, 32, 360.0, 200.0)
+    let shell = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let .Some(book) = ui.SharedDocument.new(ui.key("doc"), "", ui.doc.HistoryLimit {}, 2) else { assert false; return }
+    let .Some(pane) = book.mount(ui.key("first"), 1) else { assert false; return }
+    let app = Writing { book: move book, pane }
+    let id = ui.key("root").child("body")
+    let _ = w.step(app, mut shell, text)
+    w.input(mut app, .Focus { id })
+    let command = ui.Mods { cmd: true }
+    for raw in ["one two\nthree", "one\ntwo three", "one\r\n🧭"] {
+        w.clipboard = raw.clone()
+        w.input(mut app, .Key { key: .Char { ch: 'v' }, mods: command })
+        let _ = w.step(app, mut shell, text)
+        assert app.book.text() == raw
+        assert w.focused() == id
+        w.input(mut app, .Key { key: .Char { ch: 'z' }, mods: command })
+        let _ = w.step(app, mut shell, text)
+        assert app.book.text() == ""
+    }
+    assert app.edits == 6
+    w.input(mut app, .Key { key: .Enter })
+    let _ = w.step(app, mut shell, text)
+    assert app.book.text() == "\n"
+    w.input(mut app, .Preedit { text: "か", cursor_start: 0, cursor_end: 3 })
+    assert w.eph.preedit is .Some
+    assert app.book.text() == "\n"
+    w.input(mut app, .Commit { text: "漢🧭", composed: true })
+    let _ = w.step(app, mut shell, text)
+    assert w.eph.preedit is .None
+    assert app.book.text() == "\n漢🧭"
+    w.input(mut app, .Key { key: .Backspace })
+    let _ = w.step(app, mut shell, text)
+    assert app.book.text() == "\n漢"
+}
+
+test "peer insertion preserves a reversed selection and rejects late composition on the old revision" {
+    let w = ui.Scene.open_in<ui.EditorChange>(1, 32, 360.0, 200.0)
+    let shell = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let .Some(book) = ui.SharedDocument.new(ui.key("doc"), "A🧭\nB", ui.doc.HistoryLimit {}, 2) else { assert false; return }
+    let .Some(pane) = book.mount(ui.key("first"), 1) else { assert false; return }
+    let .Some(peer) = book.mount(ui.key("second"), 2) else { assert false; return }
+    let app = Writing { book: move book, pane }
+    let id = ui.key("root").child("body")
+    let _ = w.step(app, mut shell, text)
+    w.input(mut app, .Focus { id })
+    assert w.edit_field(mut app, id, ui.FieldChange {
+        operation: .Select, selection: ui.doc.Selection { anchor: 5, caret: 1 }
+    })
+    let _ = w.step(app, mut shell, text)
+    app.defer_edit = true
+    w.input(mut app, .Commit { text: "遅", composed: true })
+    let .Some(old) = app.held else { assert false; return }
+    let second = ui.Scene.open_in<ui.EditorChange>(2, 32, 360.0, 200.0)
+    let peer_shell = ui.Window.headless(.Dark)
+    app.pane = peer
+    let _ = second.step(app, mut peer_shell, text)
+    app.pane = pane
+    let .Some(delta) = second.edit_document(mut app.book, id, 0, .Replace {
+        selection: ui.doc.Selection {}, text: "hi "
+    }) else { assert false; return }
+    w.reconcile_document(app.book, delta)
+    let _ = w.step(app, mut shell, text)
+    assert !app.book.apply_change(old)
+    assert app.book.text() == "hi A🧭\nB"
+    assert w.focused() == id
+    let .Some(next) = app.book.session(pane) else { assert false; return }
+    assert next.selection.anchor == 8
+    assert next.selection.caret == 4
+    app.defer_edit = false
+    w.input(mut app, .Commit { text: "X" })
+    let _ = w.step(app, mut shell, text)
+    assert app.book.text() == "hi AX\nB"
+    app.defer_edit = true
+    w.input(mut app, .Commit { text: "moved" })
+    let .Some(held) = app.held else { assert false; return }
+    assert app.book.lifetimes.move_owner(pane, ui.authority.Mount { window: 3 })
+    assert !app.book.apply_change(held)
+}
